@@ -140,3 +140,13 @@ SELECT IF(count = 2, 1, error('expected LIMIT 2')) FROM (SELECT COUNT(*)::INT AS
 
 statement ok
 SELECT IF(doubled = 84, 1, error('expected doubled=84')) FROM spanner_query('SELECT Int64Col * 2 AS doubled FROM ScalarTypes WHERE Id = 1');
+
+# Request tags on a real PLAN and execution. A projected SELECT still
+# validates the complete Spanner result.
+statement ok
+SELECT IF(sum(Id) = 6, 1, error('unexpected tagged query'))
+FROM spanner_query('SELECT Id, StringCol FROM ScalarTypes', request_tag := 'app=sql,op=query', priority := 'low');
+
+statement ok
+SELECT IF(n = 0, 1, error('expected zero rows'))
+FROM (SELECT count(*) AS n FROM spanner_query('SELECT Id, StringCol FROM ScalarTypes WHERE FALSE', request_tag := repeat('x', 50)));

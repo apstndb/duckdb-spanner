@@ -68,9 +68,14 @@ impl Fixture {
         let stall = Arc::new(AtomicBool::new(false));
         let cancelled = Arc::new(AtomicUsize::new(0));
         let metadata_mode = Arc::new(AtomicUsize::new(0));
-        mock.expect_create_session().returning(|_| {
+        mock.expect_create_session().returning(|request| {
+            let role = request
+                .into_inner()
+                .session
+                .unwrap_or_default()
+                .creator_role;
             Ok(Response::new(proto::Session {
-                name: "projects/test/instances/test/databases/test/sessions/test".into(),
+                name: format!("projects/test/instances/test/databases/test/sessions/test-{role}"),
                 multiplexed: true,
                 ..Default::default()
             }))
@@ -295,6 +300,7 @@ fn copy_deadline_stops_after_an_unconfirmed_commit() {
     let observed = commits.clone();
     let (release, wait) = std::sync::mpsc::channel::<()>();
     mock.expect_commit().returning(move |req| {
+        assert!(req.get_ref().session.ends_with("/test-writer"));
         assert_eq!(req.get_ref().mutations.len(), 1);
         if observed.fetch_add(1, Ordering::SeqCst) == 1 {
             // Withhold the second acknowledgement until the client has returned.
@@ -313,6 +319,8 @@ fn copy_deadline_stops_after_an_unconfirmed_commit() {
     });
     let fixture = Fixture::with_mock(mock);
     let conn = fixture.connection();
+    conn.execute_batch("SET spanner_database_role=\x27writer\x27")
+        .unwrap();
     let error = conn
         .execute_batch(
             "COPY (SELECT i AS Id, i AS Val, 'row' AS TextVal FROM range(3) r(i))
@@ -639,9 +647,20 @@ fn sql_table_deadlines_cover_residual_and_pushed_filters() {
         assert_eq!(
             count(
                 &c,
-                &format!("SELECT count(*) FROM spanner_table_sql('Probe'{opts}) WHERE Val > 0")
+                &format!(
+                    "SELECT count(*) FROM spanner_table_sql('Probe',database_role:='reader',request_tag:='filtered'{opts}) WHERE Val > 0"
+                )
             ),
             3
+        );
+        let last = f.data_requests().pop().unwrap();
+        assert_eq!(last.request_options.unwrap().request_tag, "filtered");
+        assert!(
+            f.records
+                .lock()
+                .unwrap()
+                .iter()
+                .all(|r| r.session.ends_with("/test-reader"))
         );
         let mut headers = f.deadlines.lock().unwrap();
         assert_eq!(headers.len(), 1);

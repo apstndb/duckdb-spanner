@@ -21,3 +21,48 @@ query I
 SELECT interval_to_iso8601(INTERVAL '0 seconds');
 ----
 PT0S
+
+# Validate the public entry points without contacting Spanner.
+statement ok
+SET spanner_database_path = 'projects/test/instances/test/databases/test';
+
+statement ok
+SET spanner_database_role = 'reader';
+
+statement error
+SET spanner_database_role = '';
+----
+database_role
+
+statement error
+SET spanner_database_role = NULL;
+----
+database_role
+
+query T
+SELECT current_setting('spanner_database_role');
+----
+reader
+
+statement error
+FROM spanner_operations();
+----
+database_role
+
+statement ok
+RESET spanner_database_role;
+
+statement error
+FROM spanner_query('SELECT 1', database_role := ' ');
+----
+database_role
+
+statement error
+FROM spanner_scan('T', request_tag := repeat('x', 51));
+----
+request_tag
+
+statement error
+FROM spanner_query_plan('SELECT 1', request_tag := chr(10));
+----
+request_tag

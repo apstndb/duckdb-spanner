@@ -36,6 +36,8 @@ impl VTab for QueryPlan {
             "database",
             "endpoint",
             "endpoint_mode",
+            "database_role",
+            "request_tag",
             "params",
             "priority",
         ]
@@ -61,6 +63,7 @@ impl VTab for QueryPlan {
             &sql.to_string(),
             bind_utils::get_named_string(bind, "params").as_deref(),
             priority,
+            bind_utils::request_tag(bind)?,
             config::rpc_attempt_timeout(bind)?,
         )?
         .set_query_mode(QueryMode::Plan);

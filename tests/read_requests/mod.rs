@@ -73,9 +73,14 @@ fn stream_with_plan(
 
 #[derive(Default)]
 struct Observations {
+    second_partition: bool,
+    roles: Vec<String>,
     steps: Vec<(&'static str, Option<String>)>,
     sql: Vec<proto::ExecuteSqlRequest>,
     partition_sql: Vec<proto::PartitionQueryRequest>,
+    before_rows: Option<Box<dyn FnOnce() + Send>>,
+    response: Option<Stream>,
+    reads: Vec<proto::ReadRequest>,
     read_keys: Vec<proto::KeySet>,
 }
 
@@ -107,9 +112,15 @@ impl Service {
         let late_error = Arc::new(AtomicBool::new(false));
         let fail_partition = Arc::new(AtomicBool::new(false));
         let mut mock = MockSpanner::new();
-        mock.expect_create_session().returning(|_| {
+        let observed = seen.clone();
+        mock.expect_create_session().returning(move |req| {
+            let role = req.into_inner().session.unwrap_or_default().creator_role;
+            observed.lock().unwrap().roles.push(role.clone());
+            if role == "denied" {
+                return Err(Status::permission_denied("role denied"));
+            }
             Ok(Response::new(proto::Session {
-                name: "projects/test/instances/test/databases/test/sessions/read".into(),
+                name: format!("projects/test/instances/test/databases/test/sessions/read-{role}"),
                 multiplexed: true,
                 ..Default::default()
             }))
@@ -126,11 +137,13 @@ impl Service {
                 ..Default::default()
             }))
         });
-        let result = || {
+        let result = |second: bool| {
             Response::new(proto::PartitionResponse {
-                partitions: vec![proto::Partition {
-                    partition_token: vec![10],
-                }],
+                partitions: (10..=if second { 11 } else { 10 })
+                    .map(|token| proto::Partition {
+                        partition_token: vec![token],
+                    })
+                    .collect(),
                 transaction: None,
             })
         };
@@ -142,7 +155,7 @@ impl Service {
             if fail.load(Ordering::SeqCst) {
                 return Err(Status::failed_precondition("unpartitionable"));
             }
-            Ok(result())
+            Ok(result(observed.second_partition))
         });
         let (observed, fail) = (seen.clone(), fail_partition.clone());
         mock.expect_partition_read().returning(move |req| {
@@ -152,7 +165,7 @@ impl Service {
             if fail.load(Ordering::SeqCst) {
                 return Err(Status::failed_precondition("unpartitionable"));
             }
-            Ok(result())
+            Ok(result(observed.second_partition))
         });
         let observed = seen.clone();
         let late = late_error.clone();
@@ -164,7 +177,20 @@ impl Service {
                 "execute_read_partition"
             };
             record(&mut observed, step, &req);
+            if req.get_ref().partition_token == [11] {
+                return Ok(rows(&[("NewId", proto::TypeCode::Int64)], vec![]));
+            }
+            if req.get_ref().data_boost_enabled {
+                return Err(Status::permission_denied("Data Boost denied"));
+            }
+            observed.reads.push(req.get_ref().clone());
             observed.read_keys.push(req.into_inner().key_set.unwrap());
+            if let Some(callback) = observed.before_rows.take() {
+                callback();
+            }
+            if let Some(response) = observed.response.take() {
+                return Ok(response);
+            }
             Ok(stream_rows(
                 &[("Id", proto::TypeCode::Int64)],
                 vec![text("1")],
@@ -212,7 +238,79 @@ impl Service {
                 }),
                 _ => None,
             };
+            if req.get_ref().partition_token == [11] {
+                return Ok(rows(&[("NewId", proto::TypeCode::Int64)], vec![]));
+            }
+            if req.get_ref().data_boost_enabled {
+                return Err(Status::permission_denied("Data Boost denied"));
+            }
+            if !plan && let Some(callback) = observed.before_rows.take() {
+                callback();
+            }
+            if sql == "compat_interval" {
+                return Ok(rows(
+                    &[("duration", proto::TypeCode::Interval)],
+                    if plan {
+                        vec![]
+                    } else {
+                        vec![text("P1-2 3 4:5:6.123456")]
+                    },
+                ));
+            }
+            if sql == "pair" && plan {
+                return Ok(rows(&[("Id", Int64), ("Other", Int64)], vec![]));
+            }
+            if sql == "duplicate_struct" {
+                let fields = ["v", "v", "v_1"]
+                    .into_iter()
+                    .map(|name| proto::struct_type::Field {
+                        name: name.into(),
+                        r#type: Some(proto::Type {
+                            code: Int64 as i32,
+                            ..Default::default()
+                        }),
+                    })
+                    .collect();
+                let (tx, rx) = tokio::sync::mpsc::channel(1);
+                tx.try_send(Ok(proto::PartialResultSet {
+                    metadata: Some(proto::ResultSetMetadata {
+                        row_type: Some(proto::StructType {
+                            fields: vec![proto::struct_type::Field {
+                                name: "s".into(),
+                                r#type: Some(proto::Type {
+                                    code: proto::TypeCode::Struct as i32,
+                                    struct_type: Some(proto::StructType { fields }),
+                                    ..Default::default()
+                                }),
+                            }],
+                        }),
+                        ..Default::default()
+                    }),
+                    values: if plan {
+                        vec![]
+                    } else {
+                        vec![list(vec![text("1"), text("2"), text("3")])]
+                    },
+                    ..Default::default()
+                }))
+                .unwrap();
+                return Ok(Response::new(rx));
+            }
+            if sql == "anonymous" || sql == "duplicates" {
+                let name = if sql == "anonymous" { "" } else { "Id" };
+                return Ok(rows(
+                    &[(name, Int64), (name, Int64)],
+                    if plan {
+                        vec![]
+                    } else {
+                        vec![text("1"), text("2")]
+                    },
+                ));
+            }
             observed.sql.push(req.into_inner());
+            if !plan && let Some(response) = observed.response.take() {
+                return Ok(response);
+            }
             if plan && fixture.is_some() {
                 return Ok(stream_with_plan(
                     &[("Id", Int64)],
@@ -633,5 +731,394 @@ fn proto_enum_wire_values_and_type_names() {
             assert_eq!(ty.proto_type_fqn, fqn);
             assert_eq!(fields[name], wire, "{name}");
         }
+    }
+}
+
+#[test]
+fn result_drift_fails_even_without_rows_or_before_auto_fallback() {
+    use proto::TypeCode::{Int64, String as Str};
+    let service = Service::new();
+    for source in [
+        "spanner_query('SELECT 1'",
+        "spanner_scan('T', dialect:='googlesql'",
+    ] {
+        for mode in ["off", "auto", "required"] {
+            for (fields, values) in [
+                (vec![("Renamed", Int64)], vec![text("7")]),
+                (vec![("Renamed", Int64)], vec![]),
+                (vec![("Id", Str)], vec![]),
+                (vec![("Id", Int64), ("Extra", Int64)], vec![]),
+            ] {
+                service.seen.lock().unwrap().response = Some(rows(&fields, values));
+                let sql = format!("SELECT count(*) FROM {source},parallelism_mode:='{mode}')");
+                let err = service
+                    .conn
+                    .query_row(&sql, [], |r| r.get::<_, i64>(0))
+                    .unwrap_err();
+                assert!(
+                    err.to_string().contains("schema changed since bind"),
+                    "{sql}: {err}"
+                );
+                let seen = std::mem::take(&mut *service.seen.lock().unwrap());
+                assert!(seen.response.is_none());
+                assert_eq!(
+                    seen.steps.iter().any(|(s, _)| s.starts_with("serial_")),
+                    mode == "off"
+                );
+            }
+        }
+    }
+}
+
+const READ_SOURCES: [&str; 2] = [
+    "spanner_query('SELECT 1'",
+    "spanner_scan('T', dialect:='googlesql'",
+];
+
+#[test]
+fn data_boost_denial_cannot_replay_as_a_regular_request() {
+    let service = Service::new();
+    for source in READ_SOURCES {
+        for mode in ["required", "auto", "off"] {
+            let sql =
+                format!("SELECT Id FROM {source},parallelism_mode:='{mode}',use_data_boost:=true)");
+            let error = service
+                .conn
+                .query_row(&sql, [], |r| r.get::<_, i64>(0))
+                .unwrap_err()
+                .to_string();
+            let observed = std::mem::take(&mut *service.seen.lock().unwrap());
+            if mode == "required" {
+                assert!(error.contains("Data Boost denied"), "{error}");
+                assert_eq!(
+                    observed
+                        .steps
+                        .iter()
+                        .filter(|(s, _)| s.starts_with("execute_"))
+                        .count(),
+                    1
+                );
+                assert!(!observed.steps.iter().any(|(s, _)| s.starts_with("serial_")));
+            } else {
+                assert!(error.contains("requires parallelism_mode"), "{error}");
+                assert!(observed.steps.is_empty());
+            }
+        }
+    }
+}
+
+#[test]
+fn interrupt_before_first_row_rejects_result_and_connection_recovers() {
+    let service = Service::new();
+    for source in READ_SOURCES {
+        for mode in ["off", "auto"] {
+            let interrupt = service.conn.interrupt_handle();
+            // Signal DuckDB on the server side before releasing the first RPC reply.
+            // This checks query cancellation, not preemption of a blocked native callback.
+            service.seen.lock().unwrap().before_rows =
+                Some(Box::new(move || interrupt.interrupt()));
+            let sql = format!("SELECT sum(Id)::BIGINT FROM {source},parallelism_mode:='{mode}')");
+            let error = service
+                .conn
+                .query_row(&sql, [], |r| r.get::<_, i64>(0))
+                .unwrap_err()
+                .to_string();
+            assert!(error.to_lowercase().contains("interrupt"), "{sql}: {error}");
+            let seen = std::mem::take(&mut *service.seen.lock().unwrap());
+            assert!(seen.before_rows.is_none());
+            assert_eq!(
+                seen.steps.iter().any(|(s, _)| s.starts_with("serial_")),
+                mode == "off"
+            );
+            assert_eq!(
+                service
+                    .conn
+                    .query_row("SELECT 42", [], |r| r.get::<_, i32>(0))
+                    .unwrap(),
+                42
+            );
+        }
+    }
+}
+
+#[test]
+fn query_checks_nonprojected_metadata_and_preserves_duplicate_names() {
+    use proto::TypeCode::{Int64, String as Str};
+    let service = Service::new();
+    for mode in ["off", "auto", "required"] {
+        for fields in [
+            [("Other", Int64), ("Id", Int64)],
+            [("Id", Int64), ("Other", Str)],
+        ] {
+            service.seen.lock().unwrap().response = Some(rows(&fields, vec![text("1"), text("2")]));
+            let sql = format!("SELECT Id FROM spanner_query('pair',parallelism_mode:='{mode}')");
+            let err = service
+                .conn
+                .query_row(&sql, [], |r| r.get::<_, i64>(0))
+                .unwrap_err();
+            assert!(
+                err.to_string().contains("schema changed since bind"),
+                "{err}"
+            );
+        }
+        let sql = format!(
+            "SELECT s.v, s.v_2, s.v_1 FROM spanner_query('duplicate_struct',parallelism_mode:='{mode}')"
+        );
+        let triple = service
+            .conn
+            .query_row(&sql, [], |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, i64>(1)?,
+                    r.get::<_, i64>(2)?,
+                ))
+            })
+            .unwrap();
+        assert_eq!(triple, (1, 2, 3));
+        for fixture in ["anonymous", "duplicates"] {
+            let sql = format!("FROM spanner_query('{fixture}',parallelism_mode:='{mode}')");
+            let pair = service
+                .conn
+                .query_row(&sql, [], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)))
+                .unwrap();
+            assert_eq!(pair, (1, 2));
+        }
+    }
+}
+
+#[test]
+fn invalid_database_role_settings_keep_the_previous_session_role() {
+    let service = Service::new();
+    let conn = &service.conn;
+    conn.execute_batch("SET spanner_database_role='reader'")
+        .unwrap();
+    for expr in [
+        "''",
+        "NULL",
+        "' bad'",
+        "'bad '",
+        "'x'||chr(10)||'y'",
+        "'x'||chr(0)||'y'",
+    ] {
+        let err = conn
+            .execute_batch(&format!("SET spanner_database_role={expr}"))
+            .unwrap_err();
+        assert!(err.to_string().contains("database_role"), "{err}");
+        let role: String = conn
+            .query_row("SELECT current_setting('spanner_database_role')", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(role, "reader");
+    }
+    conn.query_row("FROM spanner_query('SELECT 1')", [], |_| Ok(()))
+        .unwrap();
+    assert_eq!(service.seen.lock().unwrap().roles, ["reader"]);
+}
+
+#[test]
+fn database_roles_are_bound_to_sessions_and_never_fall_back_on_denial() {
+    let service = Service::new();
+    let conn = &service.conn;
+    let run = |source: &str| {
+        conn.query_row(&format!("SELECT count(*) FROM {source}"), [], |r| {
+            r.get::<_, i64>(0)
+        })
+    };
+    conn.execute_batch("SET spanner_database_role='reader'")
+        .unwrap();
+    run("spanner_query('SELECT 1')").unwrap();
+    run("spanner_query_variant('SELECT 1', database_role:='auditor',parallelism_mode:='required')")
+        .unwrap();
+    run("spanner_scan_variant('T',database_role:='scanrole',dialect:='googlesql')").unwrap();
+    run("spanner_query_plan('SELECT 10',database_role:='planner')").unwrap();
+    run("spanner_query('SELECT 1',database_role:=NULL)").unwrap();
+    assert!(
+        run("spanner_query('SELECT 1',database_role:='denied')")
+            .unwrap_err()
+            .to_string()
+            .contains("role denied")
+    );
+    for bad in ["", " ", " bad", "bad ", "a\nb"] {
+        assert!(
+            run(&format!("spanner_query('SELECT 1',database_role:='{bad}')"))
+                .unwrap_err()
+                .to_string()
+                .contains("database_role")
+        );
+    }
+    assert!(
+        run("spanner_operations()")
+            .unwrap_err()
+            .to_string()
+            .contains("database_role")
+    );
+    conn.execute_batch("RESET spanner_database_role").unwrap();
+    run("spanner_query('SELECT 1')").unwrap();
+    let seen = service.seen.lock().unwrap();
+    assert_eq!(
+        seen.roles,
+        ["reader", "auditor", "scanrole", "planner", "denied", ""]
+    );
+    let sessions: Vec<_> = seen
+        .sql
+        .iter()
+        .map(|r| r.session.rsplit('/').next().unwrap())
+        .collect();
+    assert_eq!(
+        sessions,
+        [
+            "read-reader",
+            "read-reader",
+            "read-auditor",
+            "read-auditor",
+            "read-planner",
+            "read-reader",
+            "read-reader",
+            "read-",
+            "read-"
+        ]
+    );
+}
+
+#[test]
+fn request_tag_and_priority_survive_planning_partition_execution_and_fallback() {
+    let service = Service::new();
+    for mode in ["required", "auto", "off"] {
+        service
+            .fail_partition
+            .store(mode == "auto", Ordering::SeqCst);
+        for source in READ_SOURCES {
+            let tag = "x".repeat(50);
+            let sql = format!(
+                "SELECT Id FROM {source},request_tag:='{tag}',priority:='high',rpc_attempt_timeout_ms:=5000,parallelism_mode:='{mode}')"
+            );
+            assert_eq!(
+                service
+                    .conn
+                    .query_row(&sql, [], |r| r.get::<_, i64>(0))
+                    .unwrap(),
+                1
+            );
+            let seen = std::mem::take(&mut *service.seen.lock().unwrap());
+            assert_eq!(
+                seen.sql.len() + seen.reads.len(),
+                if source.contains("scan") { 1 } else { 2 }
+            );
+            for opt in seen
+                .sql
+                .iter()
+                .map(|q| &q.request_options)
+                .chain(seen.reads.iter().map(|r| &r.request_options))
+            {
+                let opt = opt.as_ref().unwrap();
+                assert_eq!(opt.request_tag, tag, "{sql}");
+                assert_eq!(opt.priority, proto::request_options::Priority::High as i32);
+                assert!(opt.transaction_tag.is_empty());
+            }
+            assert!(
+                seen.steps
+                    .iter()
+                    .all(|(_, t)| t.as_deref() == Some("5000000u"))
+            );
+        }
+    }
+    for bad in [
+        "x".repeat(51),
+        "a\nb".to_string(),
+        "日本".to_string(),
+        "x\u{7f}".to_string(),
+    ] {
+        for source in READ_SOURCES {
+            let sql = format!("FROM {source},request_tag:='{bad}')");
+            let error = service.conn.prepare(&sql).err().unwrap().to_string();
+            assert!(error.contains("request_tag"), "{error}");
+        }
+    }
+    assert!(service.seen.lock().unwrap().steps.is_empty());
+    for source in [
+        "spanner_query_plan('SELECT 10'",
+        "spanner_query_variant('SELECT 1'",
+        "spanner_scan_variant('T',dialect:='googlesql'",
+    ] {
+        let sql = format!("SELECT count(*) FROM {source},request_tag:='app=etl,job=1')");
+        service
+            .conn
+            .query_row(&sql, [], |r| r.get::<_, i64>(0))
+            .unwrap();
+        let seen = std::mem::take(&mut *service.seen.lock().unwrap());
+        assert!(!seen.sql.is_empty() || !seen.reads.is_empty());
+        for opt in seen
+            .sql
+            .iter()
+            .map(|q| &q.request_options)
+            .chain(seen.reads.iter().map(|r| &r.request_options))
+        {
+            assert_eq!(opt.as_ref().unwrap().request_tag, "app=etl,job=1");
+        }
+    }
+}
+
+#[test]
+fn compatibility_interval_text_crosses_the_sdk_and_retains_microseconds() {
+    let service = Service::new();
+    assert!(service.conn.query_row(
+        "SELECT duration = INTERVAL '14 months 3 days 04:05:06.123456' FROM spanner_query('compat_interval')",[],|r|r.get::<_,bool>(0)).unwrap());
+}
+
+#[test]
+fn prepared_query_keeps_role_and_tag_after_settings_change() {
+    let service = Service::new();
+    service.conn.execute_batch("SET spanner_database_role='bound_role'; PREPARE tagged AS SELECT Id FROM spanner_query('SELECT 1',request_tag:='prepared'); SET spanner_database_role='other_role'").unwrap();
+    for _ in 0..2 {
+        assert_eq!(
+            service
+                .conn
+                .query_row("EXECUTE tagged", [], |r| r.get::<_, i64>(0))
+                .unwrap(),
+            1
+        );
+    }
+    let seen = service.seen.lock().unwrap();
+    assert_eq!(seen.roles, ["bound_role"]);
+    assert!(seen.sql.len() >= 3);
+    for req in &seen.sql {
+        assert!(req.session.ends_with("/read-bound_role"));
+        assert_eq!(
+            req.request_options.as_ref().unwrap().request_tag,
+            "prepared"
+        );
+    }
+}
+
+#[test]
+fn second_empty_partition_is_checked_after_a_valid_partition() {
+    let service = Service::new();
+    for source in READ_SOURCES {
+        service.seen.lock().unwrap().second_partition = true;
+        let sql =
+            format!("SELECT count(*) FROM {source},parallelism_mode:='auto',max_parallelism:=1)");
+        let err = service
+            .conn
+            .query_row(&sql, [], |r| r.get::<_, i64>(0))
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("schema changed since bind"),
+            "{err}"
+        );
+        let seen = std::mem::take(&mut *service.seen.lock().unwrap());
+        assert_eq!(
+            seen.steps
+                .iter()
+                .filter(|(name, _)| name.starts_with("execute_"))
+                .count(),
+            2
+        );
+        assert!(
+            !seen
+                .steps
+                .iter()
+                .any(|(name, _)| name.starts_with("serial_"))
+        );
     }
 }

@@ -76,6 +76,7 @@ impl VTab for SpannerQueryVTab {
                 &sql,
                 params_json.as_deref(),
                 priority,
+                crate::bind_utils::request_tag(bind)?,
                 rpc_timeout,
             )?;
             let plan = statement.clone();
@@ -89,6 +90,7 @@ impl VTab for SpannerQueryVTab {
             )??;
 
             // Register output columns with DuckDB
+            let names = schema::output_names(columns.iter().map(|c| c.name.as_str()));
             for (index, col) in columns.iter().enumerate() {
                 vtab_safety::validate_result_name(
                     &col.name,
@@ -101,7 +103,7 @@ impl VTab for SpannerQueryVTab {
                             col.name
                         ))
                     })?;
-                bind.add_result_column(&col.name, logical_type)?;
+                bind.add_result_column(&names[index], logical_type)?;
             }
 
             Ok(QueryBindData {
@@ -138,6 +140,7 @@ impl VTab for SpannerQueryVTab {
 
             // Clone bind data fields for the spawned task ('static requirement)
             let profile = bind_data.profile.clone();
+            let expected: Arc<[ColumnInfo]> = bind_data.columns.clone().into();
             let statement = bind_data.statement.clone();
             let rpc_timeout = bind_data.rpc_timeout;
             let parallelism_mode = bind_data.parallelism_mode;
@@ -173,16 +176,18 @@ impl VTab for SpannerQueryVTab {
                             worker_progress.clone(),
                             rows_delivered.clone(),
                             cancellation.clone(),
+                            expected.clone(),
                         )
                         .await
                         {
                             Ok(()) => return Ok(()),
                             Err(e)
-                                if should_fallback_after_partition_error(
-                                    parallelism_mode,
-                                    rows_delivered.load(Ordering::SeqCst),
-                                    &cancellation,
-                                ) =>
+                                if !matches!(e, SpannerError::Conversion(_))
+                                    && should_fallback_after_partition_error(
+                                        parallelism_mode,
+                                        rows_delivered.load(Ordering::SeqCst),
+                                        &cancellation,
+                                    ) =>
                             {
                                 eprintln!(
                                     "[duckdb-spanner] Partitioned query failed: {e}, falling back to single query"
@@ -196,12 +201,13 @@ impl VTab for SpannerQueryVTab {
                     if cancellation.is_cancelled() {
                         return Ok(());
                     }
-                    stream_single_query(
+                    stream_single_query_with_schema(
                         &client,
                         &tx,
                         statement,
                         timestamp_bound.as_ref(),
                         &cancellation,
+                        &expected,
                     )
                     .await
                 },
@@ -251,10 +257,11 @@ impl VTab for SpannerQueryVTab {
     }
 
     // Named parameters inspired by BigQuery EXTERNAL_QUERY / CloudSpannerProperties.
-    // TODO: Add database_role once the official client exposes creator_role in SessionConfig.
     fn named_parameters() -> Option<Vec<(String, LogicalTypeHandle)>> {
         Some(vec![
             // Database identification
+            ("request_tag".into(), LogicalTypeId::Varchar.into()),
+            ("database_role".into(), LogicalTypeId::Varchar.into()),
             (
                 "database_path".to_string(),
                 LogicalTypeHandle::from(LogicalTypeId::Varchar),
@@ -389,6 +396,7 @@ async fn stream_partitioned_query(
     progress: Arc<crate::duck::ScanProgress>,
     rows_delivered: Arc<AtomicBool>,
     cancellation: CancellationToken,
+    expected: Arc<[ColumnInfo]>,
 ) -> Result<(), SpannerError> {
     let mut builder = client.batch_read_only_transaction();
     if let Some(tb) = timestamp_bound {
@@ -426,6 +434,7 @@ async fn stream_partitioned_query(
             let client = client.clone();
             let progress = progress.clone();
             let rows_delivered = rows_delivered.clone();
+            let expected = expected.clone();
             async move {
                 let mut partition = partition.set_data_boost(data_boost_enabled);
                 if let Some(timeout) = rpc_timeout {
@@ -436,20 +445,7 @@ async fn stream_partitioned_query(
                 else {
                     return Ok(());
                 };
-                let mut iter = iter?;
-                loop {
-                    let Some(next) = runtime::await_or_cancel(&cancellation, iter.next()).await
-                    else {
-                        return Ok(());
-                    };
-                    let Some(row) = next.transpose()? else {
-                        break;
-                    };
-                    if !runtime::send_or_cancel(&cancellation, &tx, Ok(row)).await {
-                        return Ok(()); // cancelled or receiver dropped
-                    }
-                    rows_delivered.store(true, Ordering::SeqCst);
-                }
+                forward_result(iter?, &tx, &cancellation, &expected, Some(&rows_delivered)).await?;
                 progress.complete_partition();
                 Ok::<(), SpannerError>(())
             }
@@ -467,16 +463,6 @@ async fn stream_partitioned_query(
     // and await every remaining partition task before this producer completes.
 }
 
-pub(crate) async fn stream_single_query(
-    client: &DatabaseClient,
-    tx: &mpsc::Sender<Result<Row, SpannerError>>,
-    stmt: Statement,
-    timestamp_bound: Option<&crate::bind_utils::TimestampBoundConfig>,
-    cancellation: &CancellationToken,
-) -> Result<(), SpannerError> {
-    stream_single_query_inner(client, tx, stmt, timestamp_bound, cancellation, None).await
-}
-
 pub(crate) async fn stream_single_query_with_schema(
     client: &DatabaseClient,
     tx: &mpsc::Sender<Result<Row, SpannerError>>,
@@ -484,25 +470,6 @@ pub(crate) async fn stream_single_query_with_schema(
     timestamp_bound: Option<&crate::bind_utils::TimestampBoundConfig>,
     cancellation: &CancellationToken,
     expected_schema: &[ColumnInfo],
-) -> Result<(), SpannerError> {
-    stream_single_query_inner(
-        client,
-        tx,
-        stmt,
-        timestamp_bound,
-        cancellation,
-        Some(expected_schema),
-    )
-    .await
-}
-
-async fn stream_single_query_inner(
-    client: &DatabaseClient,
-    tx: &mpsc::Sender<Result<Row, SpannerError>>,
-    stmt: Statement,
-    timestamp_bound: Option<&crate::bind_utils::TimestampBoundConfig>,
-    cancellation: &CancellationToken,
-    expected_schema: Option<&[ColumnInfo]>,
 ) -> Result<(), SpannerError> {
     let mut builder = client.single_use();
     if let Some(tb) = timestamp_bound {
@@ -516,30 +483,27 @@ async fn stream_single_query_inner(
     else {
         return Ok(());
     };
-    let mut iter = iter?;
-    let mut schema_checked = false;
+    forward_result(iter?, tx, cancellation, expected_schema, None).await
+}
 
-    loop {
-        let Some(next) = runtime::await_or_cancel(cancellation, iter.next()).await else {
-            return Ok(());
-        };
-        let row = next.transpose()?;
-        if !schema_checked && let Some(expected) = expected_schema {
-            // SDK 0.35 has metadata for every successfully opened result set.
-            // Validate before sending any row or declaring an empty result successful.
-            let metadata = iter.metadata();
-            schema::validate_sql_table_result_schema(
-                expected,
-                metadata.column_names(),
-                metadata.column_types(),
-            )?;
-            schema_checked = true;
-        }
-        let Some(row) = row else {
-            break;
-        };
+/// SDK 0.35 initializes metadata before returning a ResultSet, even for an
+/// empty result. A conversion error is terminal, including in auto mode.
+pub(crate) async fn forward_result(
+    mut iter: google_cloud_spanner::result::ResultSet,
+    tx: &mpsc::Sender<Result<Row, SpannerError>>,
+    cancellation: &CancellationToken,
+    expected: &[ColumnInfo],
+    rows_delivered: Option<&AtomicBool>,
+) -> Result<(), SpannerError> {
+    let metadata = iter.metadata();
+    schema::validate_result_schema(expected, metadata.column_names(), metadata.column_types())?;
+    while let Some(next) = runtime::await_or_cancel(cancellation, iter.next()).await {
+        let Some(row) = next.transpose()? else { break };
         if !runtime::send_or_cancel(cancellation, tx, Ok(row)).await {
-            return Ok(()); // cancelled or receiver dropped
+            break;
+        }
+        if let Some(delivered) = rows_delivered {
+            delivered.store(true, Ordering::SeqCst);
         }
     }
     Ok(())

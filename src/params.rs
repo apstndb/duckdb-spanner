@@ -21,16 +21,20 @@ pub(crate) const JSON_TRANSPORT_FORMAT_V1: &str = "json-text-v1";
 /// malformed names are rejected instead of being silently sent as STRING.
 #[cfg(test)]
 pub fn create_statement(sql: &str, params_json: Option<&str>) -> Result<Statement, SpannerError> {
-    create_statement_with_options(sql, params_json, None, None)
+    create_statement_with_options(sql, params_json, None, None, None)
 }
 
 pub(crate) fn create_statement_with_options(
     sql: &str,
     params_json: Option<&str>,
     priority: Option<Priority>,
+    request_tag: Option<String>,
     timeout: Option<std::time::Duration>,
 ) -> Result<Statement, SpannerError> {
     let mut builder = Statement::builder(sql);
+    if let Some(tag) = request_tag {
+        builder = builder.set_request_tag(tag);
+    }
     if let Some(timeout) = timeout {
         builder = builder.with_attempt_timeout(timeout);
     }
