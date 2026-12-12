@@ -20,6 +20,10 @@ pub(crate) const STRING_OPTIONS: &[(&str, &str)] = &[
         "Default Google Cloud project ID for Spanner",
     ),
     ("spanner_instance", "Default Spanner instance ID"),
+    (
+        "spanner_database_role",
+        "Default Spanner session creator role for data requests",
+    ),
     ("spanner_database", "Default Spanner database ID"),
     (
         "spanner_database_path",
@@ -86,9 +90,20 @@ impl Settings {
         self.strings.get(name).cloned()
     }
 }
-struct Update;
+struct Update(&'static str);
 impl CustomOptionCallbacks for Update {
-    fn update(&self, _: &Context, value: Value, _: SettingScope, _: bool) -> Result<Value> {
+    fn update(&self, _: &Context, value: Value, _: SettingScope, is_reset: bool) -> Result<Value> {
+        // Empty strings normally mean "unset". For roles that would silently
+        // select a different identity. Reject the SET before losing the old value.
+        if self.0 == "spanner_database_role" && !is_reset {
+            let role = value.get::<String>()?.ok_or_else(|| {
+                duckdb_neo::Error::invalid_input(
+                    "Use RESET spanner_database_role to clear the role",
+                )
+            })?;
+            crate::connection::validate_database_role(&role)
+                .map_err(|err| duckdb_neo::Error::invalid_input(err.to_string()))?;
+        }
         Ok(value)
     }
 }
@@ -97,14 +112,19 @@ pub(crate) fn register(ext: &Extension) -> Result<()> {
     // ordering makes every later failure detectable on the next attempt.
     // Public v2 has no equivalent function-catalog preflight for temporary macros.
     for (name, description) in STRING_OPTIONS {
-        CustomOptionBuilder::new(*name, *description, String::logical_type(ext)?, Update)
-            .register(ext)?;
+        CustomOptionBuilder::new(
+            *name,
+            *description,
+            String::logical_type(ext)?,
+            Update(name),
+        )
+        .register(ext)?;
     }
     CustomOptionBuilder::new(
         STREAM_IDLE_TIMEOUT_OPTION,
         "Maximum stream idle seconds; 0 disables",
         i64::logical_type(ext)?,
-        Update,
+        Update(STREAM_IDLE_TIMEOUT_OPTION),
     )
     .default_value(DEFAULT_STREAM_IDLE_TIMEOUT_SECS.value(ext)?)
     .register(ext)?;
@@ -112,7 +132,7 @@ pub(crate) fn register(ext: &Extension) -> Result<()> {
         RPC_TIMEOUT_OPTION,
         "Per-attempt timeout in milliseconds for query/read RPCs; 0 uses SDK defaults",
         i64::logical_type(ext)?,
-        Update,
+        Update(RPC_TIMEOUT_OPTION),
     )
     .default_value(0_i64.value(ext)?)
     .register(ext)

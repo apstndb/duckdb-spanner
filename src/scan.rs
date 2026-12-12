@@ -29,6 +29,7 @@ pub struct ScanBindData {
     keys: KeySet,
     timestamp_bound: Option<crate::bind_utils::TimestampBoundConfig>,
     priority: Option<Priority>,
+    request_tag: Option<String>,
     stream_timeout_policy: streaming::StreamTimeoutPolicy,
     rpc_timeout: Option<std::time::Duration>,
     columns: Vec<ColumnInfo>,
@@ -80,6 +81,7 @@ impl VTab for SpannerScanVTab {
             let priority = crate::bind_utils::get_named_string(bind, "priority")
                 .map(|s| crate::bind_utils::parse_priority(&s))
                 .transpose()?;
+            let request_tag = crate::bind_utils::request_tag(bind)?;
             let dialect = match crate::bind_utils::get_named_string(bind, "dialect") {
                 Some(s) => schema::parse_dialect(&s)?,
                 None => DatabaseDialect::Unspecified,
@@ -155,6 +157,7 @@ impl VTab for SpannerScanVTab {
                 keys,
                 timestamp_bound,
                 priority,
+                request_tag,
                 stream_timeout_policy,
                 rpc_timeout,
                 columns,
@@ -167,18 +170,22 @@ impl VTab for SpannerScanVTab {
             let bind_data = init.get_bind_data::<ScanBindData>();
             let vector_size = vector_size::runtime_vector_size(init.context)?;
 
-            // Get projected column indices (DuckDB tells us which columns it needs)
-            let projected_columns: Vec<usize> = init
+            let projected_columns = init
                 .get_column_indices()
+                .into_iter()
+                .map(|index| {
+                    usize::try_from(index).map_err(|_| {
+                        SpannerError::Conversion(format!(
+                            "projected scan column index {index} exceeds usize range"
+                        ))
+                    })
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            let expected: Arc<[ColumnInfo]> = projected_columns
                 .iter()
-                .map(|&idx| idx as usize)
-                .collect();
-
-            // Determine which columns to request from Spanner
-            let column_names: Vec<String> = projected_columns
-                .iter()
-                .map(|&idx| bind_data.columns[idx].name.clone())
-                .collect();
+                .map(|&idx| scan_column(&bind_data.columns, idx).cloned())
+                .collect::<Result<Vec<_>, _>>()?
+                .into();
 
             // Clone bind data fields for the spawned task ('static requirement)
             let profile = bind_data.profile.clone();
@@ -190,6 +197,7 @@ impl VTab for SpannerScanVTab {
             let max_parallelism = bind_data.max_parallelism;
             let timestamp_bound = bind_data.timestamp_bound.clone();
             let priority = bind_data.priority.clone();
+            let request_tag = bind_data.request_tag.clone();
             let rpc_timeout = bind_data.rpc_timeout;
             let stream_timeout_policy = bind_data.stream_timeout_policy;
 
@@ -208,10 +216,17 @@ impl VTab for SpannerScanVTab {
                         client = client::get_or_create_client(&profile) => client?,
                     };
 
-                    let col_refs: Vec<&str> = column_names.iter().map(|s| s.as_str()).collect();
+                    let col_refs: Vec<&str> = expected.iter().map(|c| c.name.as_str()).collect();
 
-                    let read =
-                        build_read_request(&table, &col_refs, &index, keys, priority, rpc_timeout);
+                    let read = build_read_request(
+                        &table,
+                        &col_refs,
+                        &index,
+                        keys,
+                        priority,
+                        request_tag,
+                        rpc_timeout,
+                    );
                     if parallelism_mode.uses_partitioned_api() {
                         match stream_partitioned_read(
                             &client,
@@ -224,16 +239,18 @@ impl VTab for SpannerScanVTab {
                             worker_progress.clone(),
                             rows_delivered.clone(),
                             cancellation.clone(),
+                            expected.clone(),
                         )
                         .await
                         {
                             Ok(()) => return Ok(()),
                             Err(e)
-                                if should_fallback_after_partition_error(
-                                    parallelism_mode,
-                                    rows_delivered.load(Ordering::SeqCst),
-                                    &cancellation,
-                                ) =>
+                                if !matches!(e, SpannerError::Conversion(_))
+                                    && should_fallback_after_partition_error(
+                                        parallelism_mode,
+                                        rows_delivered.load(Ordering::SeqCst),
+                                        &cancellation,
+                                    ) =>
                             {
                                 eprintln!(
                                     "[duckdb-spanner] Partitioned read failed: {e}, falling back to single read"
@@ -247,8 +264,15 @@ impl VTab for SpannerScanVTab {
                     if cancellation.is_cancelled() {
                         return Ok(());
                     }
-                    stream_single_read(&client, &tx, read, timestamp_bound.as_ref(), &cancellation)
-                        .await
+                    stream_single_read(
+                        &client,
+                        &tx,
+                        read,
+                        timestamp_bound.as_ref(),
+                        &cancellation,
+                        &expected,
+                    )
+                    .await
                 },
             )?;
 
@@ -299,10 +323,11 @@ impl VTab for SpannerScanVTab {
     }
 
     // Named parameters inspired by BigQuery EXTERNAL_QUERY / CloudSpannerProperties.
-    // TODO: Add database_role once the official client exposes creator_role in SessionConfig.
     fn named_parameters() -> Option<Vec<(String, LogicalTypeHandle)>> {
         Some(vec![
             // Database identification
+            ("request_tag".into(), LogicalTypeId::Varchar.into()),
+            ("database_role".into(), LogicalTypeId::Varchar.into()),
             (
                 "database_path".to_string(),
                 LogicalTypeHandle::from(LogicalTypeId::Varchar),
@@ -403,6 +428,7 @@ async fn stream_partitioned_read(
     progress: Arc<crate::duck::ScanProgress>,
     rows_delivered: Arc<AtomicBool>,
     cancellation: CancellationToken,
+    expected: Arc<[ColumnInfo]>,
 ) -> Result<(), SpannerError> {
     let mut batch_tx = client.batch_read_only_transaction();
     if let Some(tb) = timestamp_bound {
@@ -440,6 +466,7 @@ async fn stream_partitioned_read(
             let client = client.clone();
             let progress = progress.clone();
             let rows_delivered = rows_delivered.clone();
+            let expected = expected.clone();
             async move {
                 let mut partition = partition.set_data_boost(data_boost_enabled);
                 if let Some(timeout) = rpc_timeout {
@@ -450,20 +477,14 @@ async fn stream_partitioned_read(
                 else {
                     return Ok(());
                 };
-                let mut iter = iter?;
-                loop {
-                    let Some(next) = runtime::await_or_cancel(&cancellation, iter.next()).await
-                    else {
-                        return Ok(());
-                    };
-                    let Some(row) = next.transpose()? else {
-                        break;
-                    };
-                    if !runtime::send_or_cancel(&cancellation, &tx, Ok(row)).await {
-                        return Ok(()); // cancelled or receiver dropped
-                    }
-                    rows_delivered.store(true, Ordering::SeqCst);
-                }
+                crate::query::forward_result(
+                    iter?,
+                    &tx,
+                    &cancellation,
+                    &expected,
+                    Some(&rows_delivered),
+                )
+                .await?;
                 progress.complete_partition();
                 Ok::<(), SpannerError>(())
             }
@@ -488,6 +509,7 @@ async fn stream_single_read(
     read: ReadRequest,
     timestamp_bound: Option<&crate::bind_utils::TimestampBoundConfig>,
     cancellation: &CancellationToken,
+    expected: &[ColumnInfo],
 ) -> Result<(), SpannerError> {
     let mut spanner_tx = client.single_use();
     if let Some(tb) = timestamp_bound {
@@ -502,20 +524,7 @@ async fn stream_single_read(
     else {
         return Ok(());
     };
-    let mut iter = iter?;
-
-    loop {
-        let Some(next) = runtime::await_or_cancel(cancellation, iter.next()).await else {
-            return Ok(());
-        };
-        let Some(row) = next.transpose()? else {
-            break;
-        };
-        if !runtime::send_or_cancel(cancellation, tx, Ok(row)).await {
-            return Ok(()); // cancelled or receiver dropped
-        }
-    }
-    Ok(())
+    crate::query::forward_result(iter?, tx, cancellation, expected, None).await
 }
 
 fn should_fallback_after_partition_error(
@@ -532,6 +541,7 @@ fn build_read_request(
     index: &str,
     keys: KeySet,
     priority: Option<Priority>,
+    request_tag: Option<String>,
     rpc_timeout: Option<std::time::Duration>,
 ) -> ReadRequest {
     let columns = column_names.iter().copied();
@@ -541,6 +551,9 @@ fn build_read_request(
     } else {
         builder.with_index(index, keys)
     };
+    if let Some(tag) = request_tag {
+        builder = builder.set_request_tag(tag);
+    }
     if let Some(priority) = priority {
         builder = builder.set_priority(priority);
     }
@@ -551,6 +564,15 @@ fn build_read_request(
 }
 
 // ─── Projected Row Writing ──────────────────────────────────────────────────
+
+fn scan_column(columns: &[ColumnInfo], idx: usize) -> Result<&ColumnInfo, SpannerError> {
+    columns.get(idx).ok_or_else(|| {
+        SpannerError::Conversion(format!(
+            "projected scan column index {idx} exceeds result schema with {} columns",
+            columns.len()
+        ))
+    })
+}
 
 /// Write rows to output for projected columns using the unified conversion path.
 ///
@@ -566,7 +588,7 @@ fn write_projected_rows<R: convert::ConversionRow>(
     // Spanner row column index = i (columns requested in projected order)
     // DuckDB output vector index = i (output only contains projected columns)
     for (i, &orig_col_idx) in projected_columns.iter().enumerate() {
-        let col_info = &all_columns[orig_col_idx];
+        let col_info = scan_column(all_columns, orig_col_idx)?;
         convert::preflight_column_from_rows(rows, i, &col_info.spanner_type, &col_info.name)?;
     }
 
@@ -576,7 +598,7 @@ fn write_projected_rows<R: convert::ConversionRow>(
     }
 
     for (i, &orig_col_idx) in projected_columns.iter().enumerate() {
-        let col_info = &all_columns[orig_col_idx];
+        let col_info = scan_column(all_columns, orig_col_idx)?;
         convert::write_preflighted_column_from_rows(
             output,
             i,

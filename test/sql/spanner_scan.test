@@ -85,3 +85,11 @@ FROM spanner_scan('ScalarTypes', keys := []::BIGINT[]);
 statement ok
 SELECT IF(list(Id::BIGINT ORDER BY Id::BIGINT) = [2,3], 1, error('variant range mismatch'))
 FROM spanner_scan_variant('ScalarTypes', key_ranges := [{'start':1,'end':3,'start_closed':false,'end_closed':true}], rpc_attempt_timeout_ms := 5000);
+
+statement ok
+SELECT IF(sum(Id) = 6, 1, error('unexpected tagged scan'))
+FROM spanner_scan('ScalarTypes', request_tag := 'app=sql,op=scan', priority := 'medium');
+
+statement ok
+SELECT IF(count(*) = 0, 1, error('expected no rows'))
+FROM spanner_scan('EmptyTable', request_tag := repeat('t', 50));

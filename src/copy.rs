@@ -147,6 +147,7 @@ impl CopyToFunctionCallbacks for Copy {
             let env = std::env::var("SPANNER_EMULATOR_HOST").ok();
             let profile =
                 ConnectionProfile::resolve(path, endpoint, mode.as_deref(), None, env.as_deref())
+                    .and_then(|p| p.with_database_role(cfg("spanner_database_role")))
                     .and_then(|p| p.with_tls_settings(cfg))
                     .map_err(|e| e.to_string())?;
             let dialect = option_value(&opts, "dialect")

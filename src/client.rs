@@ -159,11 +159,13 @@ async fn create_client_inner(
     // fail within CLIENT_CONNECT_TIMEOUT instead of retrying for minutes.
     let session_options = session_request_options();
 
-    let client = spanner
+    let mut builder = spanner
         .database_client(profile.database_path())
-        .with_request_options(session_options)
-        .build()
-        .await?;
+        .with_request_options(session_options);
+    if let Some(role) = profile.database_role() {
+        builder = builder.with_database_role(role);
+    }
+    let client = builder.build().await?;
     Ok(Arc::new(client))
 }
 

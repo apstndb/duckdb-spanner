@@ -168,6 +168,9 @@ pub fn spanner_type_to_logical(spanner_type: &Type) -> Result<LogicalTypeHandle,
             let struct_type = spanner_type.struct_type().ok_or_else(|| {
                 SpannerError::Other("STRUCT result type is missing struct metadata".to_string())
             })?;
+            let names = crate::schema::output_names(
+                struct_type.fields.iter().map(|field| field.name.as_str()),
+            );
             let mut fields = Vec::with_capacity(struct_type.fields.len());
             for (index, field) in struct_type.fields.iter().enumerate() {
                 vtab_safety::validate_result_name(
@@ -187,7 +190,7 @@ pub fn spanner_type_to_logical(spanner_type: &Type) -> Result<LogicalTypeHandle,
                         field.name
                     ))
                 })?;
-                fields.push((field.name.as_str(), logical_type));
+                fields.push((names[index].as_str(), logical_type));
             }
             LogicalTypeHandle::struct_type(&fields)
         }

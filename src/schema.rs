@@ -306,17 +306,46 @@ pub struct ColumnInfo {
     pub is_generated: bool,
 }
 
-/// Check the complete remote SELECT schema before a SQL table publishes rows.
+/// Preserve remote names for validation. Only DuckDB's output labels must be
+/// unique. Reserve original labels before allocating case-insensitive suffixes.
+/// Empty names are positional and DuckDB supplies its own anonymous labels.
+pub(crate) fn output_names<'a>(names: impl Iterator<Item = &'a str> + Clone) -> Vec<String> {
+    use std::collections::{HashMap, HashSet};
+    let mut reserved: HashSet<_> = names.clone().map(str::to_ascii_lowercase).collect();
+    let mut next = HashMap::new();
+    names
+        .map(|name| {
+            if name.is_empty() {
+                return String::new();
+            }
+            let suffix = next.entry(name.to_ascii_lowercase()).or_insert(0usize);
+            if *suffix == 0 {
+                *suffix = 1;
+                return name.to_owned();
+            }
+            loop {
+                let candidate = format!("{name}_{suffix}");
+                *suffix += 1;
+                if reserved.insert(candidate.to_ascii_lowercase()) {
+                    return candidate;
+                }
+            }
+        })
+        .collect()
+}
+
+/// Check the full SQL response or the exact requested Read API projection.
+/// Compare by position so duplicate and anonymous SQL columns remain valid.
 /// Accepted filters may reference columns absent from DuckDB's projection, and
 /// even a zero-row result must satisfy the bind-time comparison/type contract.
-pub(crate) fn validate_sql_table_result_schema(
+pub(crate) fn validate_result_schema(
     expected: &[ColumnInfo],
     names: &[String],
     types: &[Type],
 ) -> Result<(), SpannerError> {
     if names.len() != expected.len() || types.len() != expected.len() {
         return Err(SpannerError::Conversion(format!(
-            "SQL table result schema changed since bind: expected {} columns, received {} names and {} types",
+            "Spanner result schema changed since bind: expected {} columns, received {} names and {} types",
             expected.len(),
             names.len(),
             types.len()
@@ -325,7 +354,7 @@ pub(crate) fn validate_sql_table_result_schema(
     for (index, ((column, name), ty)) in expected.iter().zip(names).zip(types).enumerate() {
         if column.name != *name || column.spanner_type != *ty {
             return Err(SpannerError::Conversion(format!(
-                "SQL table result schema changed since bind at column {index} ({:?}): name or type mismatch",
+                "Spanner result schema changed since bind at column {index} ({:?}): name or type mismatch",
                 column.name
             )));
         }
@@ -795,6 +824,14 @@ mod tests {
     const CONCURRENCY_TEST_TIMEOUT: Duration = Duration::from_secs(2);
 
     #[test]
+    fn output_labels_reserve_real_names_and_preserve_anonymous_positions() {
+        assert_eq!(
+            output_names(["A", "a", "A_1", "a", "A_3", "", ""].into_iter()),
+            ["A", "a_2", "A_1", "a_4", "A_3", "", ""]
+        );
+    }
+
+    #[test]
     fn sql_table_result_schema_rejects_drift_and_preserves_type_annotations() {
         let expected: Vec<_> = [
             ("Id", google_cloud_spanner::types::int64()),
@@ -812,19 +849,19 @@ mod tests {
             google_cloud_spanner::types::int64(),
             google_cloud_spanner::types::numeric(),
         ];
-        validate_sql_table_result_schema(&expected, &names, &types).unwrap();
+        validate_result_schema(&expected, &names, &types).unwrap();
         for bad_names in [
             vec!["Id".into()],
             vec!["Id".into(), "Amount".into(), "Extra".into()],
             vec!["Amount".into(), "Id".into()],
             vec!["Id".into(), "Other".into()],
         ] {
-            assert!(validate_sql_table_result_schema(&expected, &bad_names, &types).is_err());
+            assert!(validate_result_schema(&expected, &bad_names, &types).is_err());
         }
-        assert!(validate_sql_table_result_schema(&expected, &names, &types[..1]).is_err());
+        assert!(validate_result_schema(&expected, &names, &types[..1]).is_err());
         let changed = vec![types[0].clone(), google_cloud_spanner::types::pg_numeric()];
         assert_eq!(types[1].code(), changed[1].code());
-        assert!(validate_sql_table_result_schema(&expected, &names, &changed).is_err());
+        assert!(validate_result_schema(&expected, &names, &changed).is_err());
     }
 
     #[test]
@@ -837,7 +874,7 @@ mod tests {
             is_generated: false,
         }];
         let names = vec!["Items".into()];
-        validate_sql_table_result_schema(&expected, &names, std::slice::from_ref(&ty)).unwrap();
+        validate_result_schema(&expected, &names, std::slice::from_ref(&ty)).unwrap();
         for changed in [
             "ARRAY<STRUCT<value FLOAT64, label STRING(MAX)>>",
             "ARRAY<STRUCT<value INT64, other STRING(MAX)>>",
@@ -846,7 +883,7 @@ mod tests {
             let actual = types::parse_spanner_type(changed).unwrap();
             assert_eq!(ty.code(), actual.code());
             assert!(
-                validate_sql_table_result_schema(&expected, &names, &[actual]).is_err(),
+                validate_result_schema(&expected, &names, &[actual]).is_err(),
                 "{changed}"
             );
         }

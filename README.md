@@ -22,8 +22,7 @@ brew install cargo-sweep
 
 ## Known Issues and Limitations
 
-The local `0.5.0-alpha.2` migration targets DuckDB 2.0.1. It is an experimental
-ABI and Rust API change, not a release or a stability promise.
+The `0.5.0-alpha.3` development version targets DuckDB 2.0.1. The extension ABI and Rust API remain experimental.
 
 - This experimental branch targets exact DuckDB `v2.0.1` through
   `duckdb-neo =0.20001.0` and its native C API v2 entrypoint. Configuration,
@@ -68,7 +67,22 @@ ABI and Rust API change, not a release or a stability promise.
 
 - GoogleSQL `DATETIME` is unsupported until the Spanner data-plane API exposes a lossless type representation. It is never silently mapped to `STRING`.
 
-- `database_role` ([fine-grained access control](https://cloud.google.com/spanner/docs/fgac-about)) is not yet supported as a named parameter. The official Rust Spanner client does not expose `creator_role` for session creation (the underlying `BatchCreateSessionsRequest.session_template` supports it, but the client hardcodes it to `None`).
+- Spanner enforces [database roles](https://cloud.google.com/spanner/docs/fgac-about).
+  See [Database roles and request tags](#database-roles-and-request-tags) for session scope,
+  prepared statements and restrictions on Admin operations.
+
+- Each result stream must match its bound schema, including empty results and
+  individual partitions. SQL queries check all remote columns. Scans check the
+  requested columns in projection order. A mismatch fails without a serial retry.
+  If a new Spanner type is unsupported, use a remote query with
+  `CAST(column AS STRING)` when the source dialect supports that conversion.
+  DuckDB appends suffixes to repeated names in query results and STRUCT fields,
+  comparing names without regard to ASCII case. For example, `v, v, v_1` becomes
+  `v, v_2, v_1`. Values remain positional. Use explicit aliases when possible.
+
+- INTERVAL results also accept three-group text such as `P1-2 3 4:5:6.123456`
+  for compatibility. A recording RPC test exercises this through the pinned SDK.
+  The test does not establish that managed Spanner emits this spelling.
 
 - `COPY TO ... FORMAT spanner` supports scalar columns, DuckDB LIST/ARRAY source columns mapped to Spanner ARRAY targets, and DuckDB STRUCT source columns mapped to Spanner JSON targets.
 
@@ -80,7 +94,7 @@ ABI and Rust API change, not a release or a stability promise.
 
 - `COPY TO ... FORMAT spanner` commits each `mutation_batch_size` chunk independently; a mid-COPY failure leaves earlier batches committed. Use idempotent write modes (e.g. `insert_or_update`) when retrying.
 
-- Named parameters with empty string values (`project := ''`) are treated as absent (see `bind_utils::get_named_string`). `database_path` cannot be combined with `project`/`instance`/`database` named parameters.
+- Empty string options such as `project := ''` generally count as absent. An explicit empty `database_role` is an error. `database_path` cannot be combined with `project`/`instance`/`database` named parameters.
 
 ## Installation
 
@@ -394,7 +408,7 @@ FROM spanner_query_plan('SELECT Id FROM Users WHERE Id = @p',
 ```
 
 The function sends a single-use read-only PLAN request. It accepts connection
-options, `priority`, a JSON parameter string (including `spanner_params` output)
+options, `database_role`, `request_tag`, `priority`, a JSON parameter string (including `spanner_params` output)
 and the per-attempt timeout. It returns one row. If Spanner omits the plan,
 `plan_available` is false and both other columns are NULL. A present but
 empty plan has zero nodes. `plan_json` is VARCHAR containing the SDK's JSON
@@ -426,7 +440,8 @@ fold constants, rewrite lists or keep a predicate local. Accepted predicates
 are combined with `AND`. Remaining predicates run locally. Remote errors propagate,
 including after a predicate was accepted. There is no unfiltered fallback.
 
-Connection options and session defaults, `dialect`, `priority`, the four timestamp
+Connection options and session defaults, `database_role`, `request_tag`,
+`dialect`, `priority`, the four timestamp
 bound options, `rpc_attempt_timeout_ms` and `spanner_stream_idle_timeout_secs` work as for `spanner_scan`.
 An explicitly selected or detected PostgreSQL database is rejected. This source
 does not accept `index`, partitioning, Data Boost or arbitrary SQL/parameter
@@ -568,6 +583,7 @@ Session-level defaults can be set via `SET` statements. These are used when the 
 | `spanner_project` | VARCHAR | Default Google Cloud project ID |
 | `spanner_instance` | VARCHAR | Default Spanner instance ID |
 | `spanner_database` | VARCHAR | Default Spanner database ID |
+| `spanner_database_role` | VARCHAR | Default role for Spanner data sessions, including COPY |
 | `spanner_database_path` | VARCHAR | Default full database resource path (`projects/P/instances/I/databases/D`) |
 | `spanner_endpoint` | VARCHAR | Default gRPC endpoint |
 | `spanner_endpoint_mode` | VARCHAR | Default connection profile: `default`, `emulator`, `custom`, or `omni` |
@@ -602,6 +618,34 @@ SELECT * FROM spanner_query('SELECT 1');
 SELECT * FROM spanner_query('SELECT 1', database := 'other_db');
 ```
 
+### Database roles and request tags
+
+Use a database role to select the permissions for a Spanner session. Use a
+request tag to identify a workload in Spanner statistics.
+
+```sql
+SET spanner_database_role = 'analytics_reader';
+SELECT * FROM spanner_query('SELECT Id FROM Singers', request_tag := 'app=etl,step=read');
+SELECT * FROM spanner_scan('Singers', database_role := 'report_reader');
+RESET spanner_database_role;
+```
+
+The named `database_role` overrides the setting for `spanner_query`, `spanner_scan`,
+their VARIANT wrappers, `spanner_query_plan`, `spanner_table_sql` and `spanner_tables`.
+A NULL named argument inherits the setting. SET rejects NULL and empty strings
+without changing the previous role. Use RESET to clear it. An explicit role must be nonempty
+and contain no control characters or surrounding whitespace. COPY and replacement
+scans use the setting. DDL and operation listing use the Admin service and reject
+an active role. Database clients and dialect discovery are cached separately for
+each role. A prepared statement retains the role and tag from binding. Prepare it
+again after changing the setting to use the new role.
+
+Pass `request_tag` on queries, scans, VARIANT wrappers, query plans and SQL
+tables. Use up to 50 printable ASCII characters. NULL and empty tags are
+omitted. Keep personal data and secrets out of tags. Query PLAN and execution,
+including partition execution and serial fallback, carry the tag. Internal
+table schema lookups, partition creation and COPY do not use it.
+
 ### Named Parameters
 
 Named parameters are inspired by BigQuery's [`EXTERNAL_QUERY`](https://cloud.google.com/bigquery/docs/reference/standard-sql/federated_query_functions#external_query) and [`CloudSpannerProperties`](https://cloud.google.com/bigquery/docs/reference/bigqueryconnection/rest/v1/projects.locations.connections#CloudSpannerProperties).
@@ -625,6 +669,8 @@ Both functions accept the following named parameters:
 | `read_timestamp` | VARCHAR | | Read at a specific timestamp ([RFC 3339](https://datatracker.ietf.org/doc/html/rfc3339), e.g., `'2024-01-15T10:30:00Z'`) |
 | `min_read_timestamp` | VARCHAR | | Read at a timestamp no earlier than this ([RFC 3339](https://datatracker.ietf.org/doc/html/rfc3339)) |
 | `rpc_attempt_timeout_ms` | BIGINT | (config) | Per-attempt query/read RPC deadline in milliseconds. Zero selects the SDK default. |
+| `database_role` | VARCHAR | (config) | Spanner session creator role |
+| `request_tag` | VARCHAR | | Request tag for Spanner statistics |
 | `priority` | VARCHAR | | Request priority: `'low'`, `'medium'`, or `'high'` |
 
 At most one timestamp bound parameter can be specified. If none is set, Spanner uses a [strong read](https://cloud.google.com/spanner/docs/timestamp-bounds#strong) (the default).
@@ -1101,6 +1147,7 @@ This extension registers the following names into the global DuckDB namespace.
 | `spanner_project` | VARCHAR | Default Google Cloud project ID |
 | `spanner_instance` | VARCHAR | Default Spanner instance ID |
 | `spanner_database` | VARCHAR | Default Spanner database ID |
+| `spanner_database_role` | VARCHAR | Default role for Spanner data sessions, including COPY |
 | `spanner_database_path` | VARCHAR | Default full database resource path |
 | `spanner_endpoint` | VARCHAR | Default gRPC endpoint |
 | `spanner_endpoint_mode` | VARCHAR | Default connection profile |

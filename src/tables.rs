@@ -127,6 +127,7 @@ impl VTab for SpannerTablesVTab {
 
     fn named_parameters() -> Option<Vec<(String, LogicalTypeHandle)>> {
         Some(vec![
+            ("database_role".into(), LogicalTypeId::Varchar.into()),
             (
                 "database_path".to_string(),
                 LogicalTypeHandle::from(LogicalTypeId::Varchar),

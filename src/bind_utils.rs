@@ -128,6 +128,18 @@ pub fn validate_parallelism_options(
     Ok(())
 }
 
+/// Reject tags the service would silently truncate or normalize. Never echo
+/// arbitrary tag contents in an error.
+pub(crate) fn request_tag(bind: &BindInfo) -> Result<Option<String>, Box<dyn std::error::Error>> {
+    let tag = get_named_string(bind, "request_tag");
+    if let Some(s) = &tag
+        && (s.len() > 50 || !s.bytes().all(|b| (0x20..=0x7e).contains(&b)))
+    {
+        return Err("request_tag requires at most 50 printable ASCII characters".into());
+    }
+    Ok(tag)
+}
+
 /// Parse a priority string ("low", "medium", "high") into a Spanner Priority enum.
 pub fn parse_priority(s: &str) -> Result<Priority, Box<dyn std::error::Error>> {
     match s.to_ascii_lowercase().as_str() {
@@ -304,6 +316,12 @@ pub(crate) fn resolve_connection_profile(
     let admin_endpoint = resolve_admin_endpoint(bind);
     let emulator_host = std::env::var("SPANNER_EMULATOR_HOST").ok();
 
+    // Reject explicit empty roles instead of falling back to a different identity.
+    let role = bind
+        .get_named_parameter("database_role")
+        .filter(|v| !v.is_null())
+        .map(|v| v.to_string())
+        .or_else(|| config::get_config_string(bind, "spanner_database_role"));
     ConnectionProfile::resolve(
         database_path,
         endpoint,
@@ -311,6 +329,7 @@ pub(crate) fn resolve_connection_profile(
         admin_endpoint,
         emulator_host.as_deref(),
     )
+    .and_then(|profile| profile.with_database_role(role))
     .and_then(|profile| profile.with_tls_settings(|name| config::get_config_string(bind, name)))
     .map_err(Into::into)
 }

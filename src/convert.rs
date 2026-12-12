@@ -391,11 +391,10 @@ fn decode_value(
                 &|| format!("{}, field '{}'", location(), field.name),
             )?);
         }
-        let names = meta
-            .fields
-            .iter()
-            .map(|f| f.name.as_str())
-            .collect::<Vec<_>>();
+        // DuckDB matches named children by label when assigning STRUCT values.
+        // Use the same collision handling as the bound logical type.
+        let labels = crate::schema::output_names(meta.fields.iter().map(|f| f.name.as_str()));
+        let names = labels.iter().map(String::as_str).collect::<Vec<_>>();
         return Ok(duckdb_neo::connection::FFILink::create_value(
             ctx,
             ValueInput::Struct {
@@ -643,12 +642,13 @@ struct DuckDBInterval {
 
 /// Parse ISO 8601 duration string into DuckDB interval components.
 /// Format: P[nY][nM][nD][T[nH][nM][nS]]
-/// Examples: "P1Y2M3DT4H5M6S", "P1Y", "PT1H30M", "P0-3 0 0:0:0" (Spanner format)
+/// Examples: "P1Y2M3DT4H5M6S", "P1Y", "PT1H30M", "P0-3 0 0:0:0" (compatibility format)
 fn parse_iso8601_interval(s: &str) -> Result<DuckDBInterval, SpannerError> {
     let original = s.trim();
 
-    // Spanner can return intervals in a different format: "P<years>-<months> <days> <hours>:<minutes>:<seconds>"
-    // Try the Spanner-specific format first
+    // Also accept P<years>-<months> <days> <hours>:<minutes>:<seconds>.
+    // This compatibility input can cross the SDK as raw text. Its use by
+    // managed Spanner is unverified.
     if let Some(result) = try_parse_spanner_interval(original) {
         return Ok(result);
     }

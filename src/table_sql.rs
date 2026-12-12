@@ -41,6 +41,7 @@ pub struct TableSqlBindData {
     columns: Vec<ColumnInfo>,
     timestamp_bound: Option<TimestampBoundConfig>,
     priority: Option<Priority>,
+    request_tag: Option<String>,
     rpc_timeout: Option<std::time::Duration>,
     stream_timeout_policy: streaming::StreamTimeoutPolicy,
     filter_pushdown: bool,
@@ -109,6 +110,7 @@ fn build_statement(
     columns: &[ColumnInfo],
     filters: &Filters,
     priority: Option<Priority>,
+    request_tag: Option<&str>,
     rpc_timeout: Option<std::time::Duration>,
 ) -> CallbackResult<Statement> {
     if columns.is_empty() {
@@ -163,6 +165,9 @@ fn build_statement(
     if let Some(timeout) = rpc_timeout {
         builder = builder.with_attempt_timeout(timeout);
     }
+    if let Some(tag) = request_tag {
+        builder = builder.set_request_tag(tag);
+    }
     if let Some(priority) = priority {
         builder = builder.set_priority(priority);
     }
@@ -201,6 +206,7 @@ impl VTab for SpannerTableSqlVTab {
             .map(|p| bind_utils::parse_priority(&p))
             .transpose()?;
         let stream_timeout_policy = crate::config::resolve_stream_timeout_policy(bind)?;
+        let request_tag = bind_utils::request_tag(bind)?;
         let rpc_timeout = crate::config::rpc_attempt_timeout(bind)?;
         let schema_profile = profile.clone();
         let schema_table = table.clone();
@@ -235,6 +241,7 @@ impl VTab for SpannerTableSqlVTab {
             columns,
             timestamp_bound,
             priority,
+            request_tag,
             rpc_timeout,
             stream_timeout_policy,
             filter_pushdown: bind_utils::get_named_bool(bind, "filter_pushdown", true),
@@ -322,6 +329,7 @@ impl VTab for SpannerTableSqlVTab {
             &bind.columns,
             &filters,
             bind.priority.clone(),
+            bind.request_tag.as_deref(),
             bind.rpc_timeout,
         )?;
         let profile = bind.profile.clone();
@@ -377,6 +385,8 @@ impl VTab for SpannerTableSqlVTab {
             "database",
             "endpoint",
             "endpoint_mode",
+            "database_role",
+            "request_tag",
             "dialect",
             "read_timestamp",
             "min_read_timestamp",
@@ -450,7 +460,7 @@ mod tests {
         assert!(!insert_filter(&mut filters, 1, Greater(1)));
         assert!(!insert_filter(&mut filters, 1, OneOf(vec![3])));
         assert!(insert_filter(&mut filters, 0, OneOf(vec![42])));
-        let stmt = build_statement("T", &columns(), &filters, None, None).unwrap();
+        let stmt = build_statement("T", &columns(), &filters, None, None, None).unwrap();
         assert!(stmt.sql().contains(" = @__duckdb_spanner_filter_0 AND "));
         assert!(
             stmt.sql()
@@ -458,7 +468,7 @@ mod tests {
         );
         for bad in [vec![], vec![1; MAX_VALUES + 1]] {
             filters.insert(1, OneOf(bad));
-            assert!(build_statement("T", &columns(), &filters, None, None).is_err());
+            assert!(build_statement("T", &columns(), &filters, None, None, None).is_err());
         }
     }
     #[test]
@@ -485,6 +495,7 @@ mod tests {
                 &cols,
                 &Filters::from([(0, Greater(n)), (1, Greater(n))]),
                 Some(Priority::Low),
+                Some("tag"),
                 None,
             )
             .unwrap();
@@ -496,17 +507,33 @@ mod tests {
             // recording gRPC integration tests, not this SQL construction test.
         }
         assert!(
-            !build_statement("T", &cols, &Filters::new(), None, None)
+            !build_statement("T", &cols, &Filters::new(), None, None, None)
                 .unwrap()
                 .sql()
                 .contains(" WHERE ")
         );
         assert!(
-            build_statement("T", &cols, &Filters::from([(3, Greater(0))]), None, None).is_err()
+            build_statement(
+                "T",
+                &cols,
+                &Filters::from([(3, Greater(0))]),
+                None,
+                None,
+                None
+            )
+            .is_err()
         );
         assert!(
-            build_statement("T", &cols, &Filters::from([(2, Greater(0))]), None, None).is_err()
+            build_statement(
+                "T",
+                &cols,
+                &Filters::from([(2, Greater(0))]),
+                None,
+                None,
+                None
+            )
+            .is_err()
         );
-        assert!(build_statement("T", &[], &Filters::new(), None, None).is_err());
+        assert!(build_statement("T", &[], &Filters::new(), None, None, None).is_err());
     }
 }

@@ -45,6 +45,7 @@ pub(crate) enum TlsMode {
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub(crate) struct ConnectionIdentity {
     database_path: String,
+    database_role: Option<String>,
     endpoint_mode: EndpointMode,
     data_endpoint: Option<String>,
     authentication: AuthenticationMode,
@@ -84,11 +85,21 @@ impl ConnectionIdentity {
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub(crate) struct ConnectionProfile {
     database_path: String,
+    database_role: Option<String>,
     endpoint_mode: EndpointMode,
     data_endpoint: Option<String>,
     explicit_admin_endpoint: Option<String>,
     sdk_emulator_mode: bool,
     custom_tls: Option<Arc<TlsSnapshot>>,
+}
+
+pub(crate) fn validate_database_role(name: &str) -> Result<(), ConnectionProfileError> {
+    if name.is_empty() || name.trim() != name || name.chars().any(char::is_control) {
+        return Err(ConnectionProfileError::new(
+            "database_role must be nonempty without surrounding whitespace or control characters",
+        ));
+    }
+    Ok(())
 }
 
 impl ConnectionProfile {
@@ -162,12 +173,28 @@ impl ConnectionProfile {
 
         Ok(Self {
             database_path,
+            database_role: None,
             endpoint_mode: mode,
             data_endpoint,
             explicit_admin_endpoint,
             sdk_emulator_mode,
             custom_tls: None,
         })
+    }
+
+    pub(crate) fn with_database_role(
+        mut self,
+        role: Option<String>,
+    ) -> Result<Self, ConnectionProfileError> {
+        if let Some(name) = &role {
+            validate_database_role(name)?;
+        }
+        self.database_role = role;
+        Ok(self)
+    }
+
+    pub(crate) fn database_role(&self) -> Option<&str> {
+        self.database_role.as_deref()
     }
 
     /// Freeze validated TLS file contents before any data or schema cache lookup.
@@ -186,6 +213,11 @@ impl ConnectionProfile {
     /// The pinned REST DatabaseAdmin client does not consume Spanner TlsConfig.
     /// Fail before Admin/cache access rather than silently using different trust.
     pub(crate) fn ensure_admin_transport(&self) -> Result<(), ConnectionProfileError> {
+        if self.database_role.is_some() {
+            return Err(ConnectionProfileError::new(
+                "database_role applies to Spanner data sessions only. Reset spanner_database_role before using DDL or operations",
+            ));
+        }
         if self.custom_tls.is_some() {
             return Err(ConnectionProfileError::new(
                 "Custom Omni TLS settings are unsupported for DDL/operations by the current DatabaseAdmin REST transport",
@@ -247,6 +279,7 @@ impl ConnectionProfile {
     pub(crate) fn identity(&self) -> ConnectionIdentity {
         ConnectionIdentity {
             database_path: self.database_path.clone(),
+            database_role: self.database_role.clone(),
             endpoint_mode: self.endpoint_mode,
             data_endpoint: self.data_endpoint.clone(),
             authentication: self.authentication(),
@@ -261,7 +294,7 @@ impl ConnectionProfile {
     pub(crate) fn cache_key(&self) -> String {
         let identity = self.identity();
         format!(
-            "database={:?};mode={:?};endpoint={:?};auth={:?};tls={:?};sdk_emulator={};custom_tls={:?}",
+            "database={:?};mode={:?};endpoint={:?};auth={:?};tls={:?};sdk_emulator={};custom_tls={:?};role={:?}",
             identity.database_path,
             identity.endpoint_mode,
             identity.data_endpoint,
@@ -269,6 +302,7 @@ impl ConnectionProfile {
             identity.tls,
             identity.sdk_emulator_mode,
             identity.custom_tls,
+            identity.database_role,
         )
     }
 }
