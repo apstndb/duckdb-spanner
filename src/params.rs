@@ -1,6 +1,8 @@
+use base64::Engine;
 use google_cloud_spanner::model::request_options::Priority;
 use google_cloud_spanner::statement::{Statement, StatementBuilder};
 use google_cloud_spanner::types::{self as spanner_types, Type, TypeCode};
+use google_cloud_spanner::value::Value as SpannerValue;
 
 use crate::error::SpannerError;
 use crate::types;
@@ -17,24 +19,21 @@ pub(crate) const JSON_TRANSPORT_FORMAT_V1: &str = "json-text-v1";
 ///
 /// Explicit type strings are parsed before the statement is built. Unknown or
 /// malformed names are rejected instead of being silently sent as STRING.
+#[cfg(test)]
 pub fn create_statement(sql: &str, params_json: Option<&str>) -> Result<Statement, SpannerError> {
-    create_statement_inner(sql, params_json, None)
+    create_statement_with_options(sql, params_json, None, None)
 }
 
-pub fn create_statement_with_priority(
+pub(crate) fn create_statement_with_options(
     sql: &str,
     params_json: Option<&str>,
     priority: Option<Priority>,
-) -> Result<Statement, SpannerError> {
-    create_statement_inner(sql, params_json, priority)
-}
-
-fn create_statement_inner(
-    sql: &str,
-    params_json: Option<&str>,
-    priority: Option<Priority>,
+    timeout: Option<std::time::Duration>,
 ) -> Result<Statement, SpannerError> {
     let mut builder = Statement::builder(sql);
+    if let Some(timeout) = timeout {
+        builder = builder.with_attempt_timeout(timeout);
+    }
     if let Some(priority) = priority {
         builder = builder.set_priority(priority);
     }
@@ -167,11 +166,11 @@ fn add_scalar_param(
         }
         TypeCode::Float32 => {
             let value = float_param_value(key, "FLOAT32", value, true)?;
-            builder.add_typed_param(key, &value, spanner_type)
+            builder.add_typed_param(key, value, spanner_type)
         }
         TypeCode::Float64 => {
             let value = float_param_value(key, "FLOAT64", value, false)?;
-            builder.add_typed_param(key, &value, spanner_type)
+            builder.add_typed_param(key, value, spanner_type)
         }
         TypeCode::String => {
             let s = if json_text_transport {
@@ -181,6 +180,8 @@ fn add_scalar_param(
             };
             builder.add_typed_param(key, s, spanner_type)
         }
+        TypeCode::Proto => builder.add_typed_param(key, proto_payload(key, value)?, spanner_type),
+        TypeCode::Enum => builder.add_typed_param(key, enum_number(key, value)?, spanner_type),
         TypeCode::Bytes => {
             let s = require_string(key, "BYTES", value)?;
             builder.add_typed_param(key, s, spanner_type)
@@ -256,21 +257,21 @@ fn add_array_param(
             let v = parse_array(key, arr, |_, v| {
                 v.as_bool().ok_or_else(|| param_err(key, "BOOL", v))
             })?;
-            builder.add_typed_param(key, &v, spanner_type)
+            builder.add_typed_param(key, v, spanner_type)
         }
         TypeCode::Int64 => {
             let v = parse_array(key, arr, |_, v| {
                 v.as_i64().ok_or_else(|| param_err(key, "INT64", v))
             })?;
-            builder.add_typed_param(key, &v, spanner_type)
+            builder.add_typed_param(key, v, spanner_type)
         }
         TypeCode::Float32 => {
             let v = parse_float_array(key, arr, "FLOAT32", true)?;
-            builder.add_typed_param(key, &v, spanner_type)
+            builder.add_typed_param(key, v, spanner_type)
         }
         TypeCode::Float64 => {
             let v = parse_float_array(key, arr, "FLOAT64", false)?;
-            builder.add_typed_param(key, &v, spanner_type)
+            builder.add_typed_param(key, v, spanner_type)
         }
         TypeCode::String => {
             let v = if json_text_transport {
@@ -278,25 +279,33 @@ fn add_array_param(
             } else {
                 parse_array(key, arr, |_, v| Ok(json_to_string_coerce(v)))?
             };
-            builder.add_typed_param(key, &v, spanner_type)
+            builder.add_typed_param(key, v, spanner_type)
+        }
+        TypeCode::Proto => {
+            // Each element is an already encoded PROTO value, not an array of byte integers.
+            let values = parse_array(key, arr, proto_payload)?;
+            builder.add_typed_param(key, values, spanner_type)
+        }
+        TypeCode::Enum => {
+            builder.add_typed_param(key, parse_array(key, arr, enum_number)?, spanner_type)
         }
         TypeCode::Bytes => {
             let v = parse_array(key, arr, |k, v| {
                 Ok(require_string(k, "BYTES", v)?.to_string())
             })?;
-            builder.add_typed_param(key, &v, spanner_type)
+            builder.add_typed_param(key, v, spanner_type)
         }
         TypeCode::Date => {
             let v = parse_array(key, arr, |k, v| {
                 Ok(require_string(k, "DATE", v)?.to_string())
             })?;
-            builder.add_typed_param(key, &v, spanner_type)
+            builder.add_typed_param(key, v, spanner_type)
         }
         TypeCode::Timestamp => {
             let v = parse_array(key, arr, |k, v| {
                 Ok(require_string(k, "TIMESTAMP", v)?.to_string())
             })?;
-            builder.add_typed_param(key, &v, spanner_type)
+            builder.add_typed_param(key, v, spanner_type)
         }
         TypeCode::Numeric => {
             let v = parse_array(key, arr, |k, v| match v {
@@ -304,7 +313,7 @@ fn add_array_param(
                 serde_json::Value::Number(n) => Ok(n.to_string()),
                 _ => Err(param_err(k, "NUMERIC", v)),
             })?;
-            builder.add_typed_param(key, &v, spanner_type)
+            builder.add_typed_param(key, v, spanner_type)
         }
         TypeCode::Json => {
             let v = if json_text_transport {
@@ -316,19 +325,19 @@ fn add_array_param(
                     json_param_string(k, v, "JSON array element")
                 })?
             };
-            builder.add_typed_param(key, &v, spanner_type)
+            builder.add_typed_param(key, v, spanner_type)
         }
         TypeCode::Uuid => {
             let v = parse_array(key, arr, |k, v| {
                 Ok(require_string(k, "UUID", v)?.to_string())
             })?;
-            builder.add_typed_param(key, &v, spanner_type)
+            builder.add_typed_param(key, v, spanner_type)
         }
         TypeCode::Interval => {
             let v = parse_array(key, arr, |k, v| {
                 Ok(require_string(k, "INTERVAL", v)?.to_string())
             })?;
-            builder.add_typed_param(key, &v, spanner_type)
+            builder.add_typed_param(key, v, spanner_type)
         }
         other => {
             return Err(SpannerError::Other(format!(
@@ -339,15 +348,31 @@ fn add_array_param(
     Ok(builder)
 }
 
+fn proto_payload(key: &str, value: &serde_json::Value) -> Result<SpannerValue, SpannerError> {
+    let encoded = require_string(key, "PROTO", value)?;
+    base64::engine::general_purpose::STANDARD
+        .decode(encoded)
+        .map_err(|e| {
+            SpannerError::Other(format!("Invalid PROTO base64 for parameter '{key}': {e}"))
+        })?;
+    Ok(SpannerValue::from(encoded))
+}
+
+fn enum_number(key: &str, value: &serde_json::Value) -> Result<i64, SpannerError> {
+    value
+        .as_i64()
+        .and_then(|n| i32::try_from(n).ok())
+        .map(i64::from)
+        .ok_or_else(|| param_err(key, "ENUM (signed 32-bit number)", value))
+}
+
 fn float_param_value(
     key: &str,
     type_name: &str,
     value: &serde_json::Value,
     narrow_to_f32: bool,
-) -> Result<prost_types::Value, SpannerError> {
-    use prost_types::value::Kind;
-
-    let kind = match value {
+) -> Result<SpannerValue, SpannerError> {
+    let wire = match value {
         serde_json::Value::Number(number) => {
             let parsed = number
                 .as_f64()
@@ -357,17 +382,17 @@ fn float_param_value(
                 if parsed.is_finite() && !narrowed.is_finite() {
                     return Err(param_err(key, type_name, value));
                 }
-                Kind::NumberValue(narrowed as f64)
+                SpannerValue::from(narrowed)
             } else {
-                Kind::NumberValue(parsed)
+                SpannerValue::from(parsed)
             }
         }
         serde_json::Value::String(s) if matches!(s.as_str(), "NaN" | "Infinity" | "-Infinity") => {
-            Kind::StringValue(s.clone())
+            SpannerValue::from(s.as_str())
         }
         _ => return Err(param_err(key, type_name, value)),
     };
-    Ok(prost_types::Value { kind: Some(kind) })
+    Ok(wire)
 }
 
 fn parse_float_array(
@@ -375,14 +400,12 @@ fn parse_float_array(
     values: &[serde_json::Value],
     type_name: &str,
     narrow_to_f32: bool,
-) -> Result<Vec<prost_types::Value>, SpannerError> {
+) -> Result<Vec<SpannerValue>, SpannerError> {
     values
         .iter()
         .map(|value| {
             if value.is_null() {
-                Ok(prost_types::Value {
-                    kind: Some(prost_types::value::Kind::NullValue(0)),
-                })
+                Ok(SpannerValue::null())
             } else {
                 float_param_value(key, type_name, value, narrow_to_f32)
             }
@@ -543,6 +566,35 @@ mod tests {
     }
 
     #[test]
+    fn proto_and_enum_validate_before_rpc() {
+        use serde_json::json;
+        for (ty, value, ok) in [
+            ("PROTO<example.Msg>", json!("AP8="), true),
+            ("PROTO<example.Msg>", json!(""), true),
+            ("PROTO<example.Msg>", json!(null), true),
+            ("PROTO<example.Msg>", json!("AP9="), false),
+            ("PROTO<example.Msg>", json!([0, 255]), false),
+            ("ENUM<example.Status>", json!(i32::MIN), true),
+            ("ENUM<example.Status>", json!(i32::MAX), true),
+            ("ENUM<example.Status>", json!(2147483648_i64), false),
+            ("ENUM<example.Status>", json!(-2147483649_i64), false),
+            ("ENUM<example.Status>", json!(1.25), false),
+            ("ENUM<example.Status>", json!("OK"), false),
+            ("ARRAY<PROTO<example.Msg>>", json!(["AP8=", null, ""]), true),
+            ("ARRAY<PROTO<example.Msg>>", json!(["%%"]), false),
+            ("ARRAY<ENUM<example.Status>>", json!([-1, null, 0]), true),
+            ("ARRAY<ENUM<example.Status>>", json!([1, "2"]), false),
+        ] {
+            let params = json!({"p":{"type":ty,"value":value}});
+            assert_eq!(
+                create_statement("SELECT @p", Some(&params.to_string())).is_ok(),
+                ok,
+                "{params}"
+            );
+        }
+    }
+
+    #[test]
     fn test_typed_non_finite_float_values() {
         create_statement(
             "SELECT @f32_nan, @f64_inf",
@@ -562,11 +614,33 @@ mod tests {
         for special in ["NaN", "Infinity", "-Infinity"] {
             let json = serde_json::Value::String(special.to_string());
             let value = float_param_value("v", "FLOAT64", &json, false).unwrap();
-            assert!(matches!(
-                value.kind,
-                Some(prost_types::value::Kind::StringValue(ref actual)) if actual == special
-            ));
+            assert_eq!(value.as_str(), Some(special));
         }
+    }
+
+    #[test]
+    fn float_array_preserves_wire_kinds_and_float32_range() {
+        let input = serde_json::json!([16777217, null, "NaN", "Infinity", "-Infinity"]);
+        let values = input.as_array().unwrap();
+        for (ty, narrow, expected) in [
+            ("FLOAT32", true, 16777216.0),
+            ("FLOAT64", false, 16777217.0),
+        ] {
+            let wire = parse_float_array("v", values, ty, narrow).unwrap();
+            assert_eq!(wire[0].as_f64(), Some(expected));
+            assert!(wire[1].is_null());
+            for (value, text) in wire[2..].iter().zip(["NaN", "Infinity", "-Infinity"]) {
+                assert_eq!(value.as_str(), Some(text));
+            }
+        }
+        let large = serde_json::json!(1e100);
+        assert!(float_param_value("v", "FLOAT32", &large, true).is_err());
+        assert_eq!(
+            float_param_value("v", "FLOAT64", &large, false)
+                .unwrap()
+                .as_f64(),
+            Some(1e100)
+        );
     }
 
     #[test]

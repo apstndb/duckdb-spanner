@@ -51,7 +51,7 @@ fn kind_name(kind: Kind) -> &'static str {
         Kind::Number => "Number",
         Kind::String => "String",
         Kind::Bool => "Bool",
-        Kind::Struct => "Struct",
+        Kind::Unknown => "Unknown",
         Kind::List => "List",
     }
 }
@@ -89,7 +89,7 @@ impl PreflightState {
                 let element_context = || format!("{}, array element type", context());
                 Ok(Self::Array {
                     child_count: 0,
-                    element: Box::new(Self::for_type(&element_type, &element_context)?),
+                    element: Box::new(Self::for_type(element_type, &element_context)?),
                 })
             }
             TypeCode::Struct => {
@@ -160,7 +160,7 @@ fn preflight_value(
                     context()
                 )));
             };
-            preflight_list_value(value, &element_type, child_count, element, context)
+            preflight_list_value(value, element_type, child_count, element, context)
         }
         TypeCode::Struct => {
             let struct_type = spanner_type.struct_type().ok_or_else(|| {
@@ -197,7 +197,7 @@ fn preflight_list_value(
         return Ok(());
     }
     let values = value
-        .try_as_list()
+        .as_list()
         .ok_or_else(|| type_mismatch_error("ARRAY (List)", value.kind(), &context()))?;
     let new_child_count = checked_child_count(*child_count, values.len(), context)?;
 
@@ -219,7 +219,7 @@ fn preflight_struct_value(
         return Ok(());
     }
     let values = value
-        .try_as_list()
+        .as_list()
         .ok_or_else(|| type_mismatch_error("STRUCT (List)", value.kind(), &context()))?;
 
     validate_struct_value_arity(values.len(), struct_type.fields.len(), context)?;
@@ -350,14 +350,14 @@ fn decode_value(
         let child_type = ty
             .array_element_type()
             .ok_or_else(|| SpannerError::Conversion("missing array metadata".into()))?;
-        let child_logical = crate::types::spanner_type_to_logical(&child_type)?.build(ctx)?;
+        let child_logical = crate::types::spanner_type_to_logical(child_type)?.build(ctx)?;
         let children = value
-            .try_as_list()
+            .as_list()
             .ok_or_else(|| type_mismatch_error("ARRAY", value.kind(), &location()))?
             .iter()
             .enumerate()
             .map(|(i, v)| {
-                decode_value(ctx, v, &child_type, &|| {
+                decode_value(ctx, v, child_type, &|| {
                     format!("{}, array element {i}", location())
                 })
             })
@@ -375,7 +375,7 @@ fn decode_value(
             .struct_type()
             .ok_or_else(|| SpannerError::Conversion("missing struct metadata".into()))?;
         let values = value
-            .try_as_list()
+            .as_list()
             .ok_or_else(|| type_mismatch_error("STRUCT", value.kind(), &location()))?;
         validate_struct_value_arity(values.len(), meta.fields.len(), location)?;
         let mut children = Vec::with_capacity(values.len());
@@ -498,7 +498,7 @@ fn prepare_scalar_value<'a>(
 
     match type_code {
         TypeCode::Bool => value
-            .try_as_bool()
+            .as_bool()
             .map(PreparedScalar::Bool)
             .ok_or_else(|| type_mismatch_error("BOOL (Bool)", value.kind(), &context())),
         TypeCode::Int64 | TypeCode::Enum => {
@@ -508,16 +508,16 @@ fn prepare_scalar_value<'a>(
                 "INT64 (String)"
             };
             let value = value
-                .try_as_string()
+                .as_str()
                 .ok_or_else(|| type_mismatch_error(expected, value.kind(), &context()))?
                 .parse::<i64>()
                 .map_err(|e| SpannerError::Conversion(format!("INT64 parse error: {e}")))?;
             Ok(PreparedScalar::I64(value))
         }
         TypeCode::Float32 => {
-            let value = if let Some(value) = value.try_as_f64() {
+            let value = if let Some(value) = value.as_f64() {
                 value as f32
-            } else if let Some(value) = value.try_as_string() {
+            } else if let Some(value) = value.as_str() {
                 value
                     .parse::<f32>()
                     .map_err(|e| SpannerError::Conversion(format!("FLOAT32 parse error: {e}")))?
@@ -531,9 +531,9 @@ fn prepare_scalar_value<'a>(
             Ok(PreparedScalar::F32(value))
         }
         TypeCode::Float64 => {
-            let value = if let Some(value) = value.try_as_f64() {
+            let value = if let Some(value) = value.as_f64() {
                 value
-            } else if let Some(value) = value.try_as_string() {
+            } else if let Some(value) = value.as_str() {
                 value
                     .parse::<f64>()
                     .map_err(|e| SpannerError::Conversion(format!("FLOAT64 parse error: {e}")))?
@@ -548,7 +548,7 @@ fn prepare_scalar_value<'a>(
         }
         TypeCode::Numeric => {
             let value = value
-                .try_as_string()
+                .as_str()
                 .ok_or_else(|| type_mismatch_error("NUMERIC (String)", value.kind(), &context()))?;
             if is_pg_numeric(spanner_type) {
                 checked_duckdb_index(value.len(), "string length", context)?;
@@ -572,14 +572,14 @@ fn prepare_scalar_value<'a>(
             Ok(PreparedScalar::I128(decimal.value))
         }
         TypeCode::String | TypeCode::Json => {
-            let value = value.try_as_string().ok_or_else(|| {
+            let value = value.as_str().ok_or_else(|| {
                 type_mismatch_error("STRING/JSON (String)", value.kind(), &context())
             })?;
             checked_duckdb_index(value.len(), "string length", context)?;
             Ok(PreparedScalar::String(value))
         }
         TypeCode::Bytes | TypeCode::Proto => {
-            let value = value.try_as_string().ok_or_else(|| {
+            let value = value.as_str().ok_or_else(|| {
                 type_mismatch_error("BYTES/PROTO (String, base64)", value.kind(), &context())
             })?;
             let value = base64_decode(value)?;
@@ -588,7 +588,7 @@ fn prepare_scalar_value<'a>(
         }
         TypeCode::Date => {
             let value = value
-                .try_as_string()
+                .as_str()
                 .ok_or_else(|| type_mismatch_error("DATE (String)", value.kind(), &context()))?;
             let format = time::format_description::well_known::Iso8601::DATE;
             let date = time::Date::parse(value, &format)
@@ -596,7 +596,7 @@ fn prepare_scalar_value<'a>(
             Ok(PreparedScalar::I32((date - EPOCH_DATE).whole_days() as i32))
         }
         TypeCode::Timestamp => {
-            let value = value.try_as_string().ok_or_else(|| {
+            let value = value.as_str().ok_or_else(|| {
                 type_mismatch_error("TIMESTAMP (String)", value.kind(), &context())
             })?;
             let timestamp =
@@ -608,7 +608,7 @@ fn prepare_scalar_value<'a>(
         }
         TypeCode::Uuid => {
             let value = value
-                .try_as_string()
+                .as_str()
                 .ok_or_else(|| type_mismatch_error("UUID (String)", value.kind(), &context()))?;
             let value = uuid::Uuid::parse_str(value)
                 .map_err(|e| SpannerError::Conversion(format!("UUID parse error: {e}")))?
@@ -617,7 +617,7 @@ fn prepare_scalar_value<'a>(
             Ok(PreparedScalar::U128(value))
         }
         TypeCode::Interval => {
-            let value = value.try_as_string().ok_or_else(|| {
+            let value = value.as_str().ok_or_else(|| {
                 type_mismatch_error("INTERVAL (String)", value.kind(), &context())
             })?;
             Ok(PreparedScalar::Interval(parse_iso8601_interval(value)?))
@@ -1124,7 +1124,7 @@ mod tests {
         assert_eq!(kind_name(Kind::Number), "Number");
         assert_eq!(kind_name(Kind::String), "String");
         assert_eq!(kind_name(Kind::Bool), "Bool");
-        assert_eq!(kind_name(Kind::Struct), "Struct");
+        assert_eq!(kind_name(Kind::Unknown), "Unknown");
         assert_eq!(kind_name(Kind::List), "List");
     }
 
@@ -1198,9 +1198,9 @@ mod tests {
         write_preflighted_column_from_rows(output, 0, &rows, 0, ty, "payload")
     }
     fn output<'a>(
-        context: &'a impl duckdb_neo::connection::FFILink,
+        context: &'a duckdb_neo::connection::Connection,
         ty: &Type,
-    ) -> DataChunkHandle<'a> {
+    ) -> DataChunkHandle<'a, 'static> {
         DataChunkHandle::new(
             context,
             &[crate::types::spanner_type_to_logical(ty).unwrap()],
@@ -1324,12 +1324,7 @@ mod tests {
             array_type(scalar_type(TypeCode::Int64)),
         ] {
             let mut out = output(&context, &ty);
-            write_values(
-                &mut out,
-                &ty,
-                vec![null(), prost_types::Value { kind: None }.to_value()],
-            )
-            .unwrap();
+            write_values(&mut out, &ty, vec![null(), SpannerValue::default()]).unwrap();
             assert_eq!(out.len().unwrap(), 2);
             assert!(out.value_at(0, 0).unwrap().is_null().unwrap());
             assert!(out.value_at(0, 1).unwrap().is_null().unwrap());

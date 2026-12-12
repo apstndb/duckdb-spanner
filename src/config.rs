@@ -12,6 +12,8 @@ use duckdb_neo::{
 };
 use std::collections::HashMap;
 pub(crate) const STREAM_IDLE_TIMEOUT_OPTION: &str = "spanner_stream_idle_timeout_secs";
+const RPC_TIMEOUT_OPTION: &str = "spanner_rpc_attempt_timeout_ms";
+const MAX_RPC_TIMEOUT_MS: i64 = 365 * 24 * 60 * 60 * 1000;
 pub(crate) const STRING_OPTIONS: &[(&str, &str)] = &[
     (
         "spanner_project",
@@ -53,6 +55,7 @@ pub(crate) const STRING_OPTIONS: &[(&str, &str)] = &[
 pub(crate) struct Settings {
     strings: HashMap<String, String>,
     timeout: i64,
+    rpc_timeout_ms: i64,
 }
 impl Settings {
     pub(crate) fn read(ctx: &Context) -> Result<Self> {
@@ -69,7 +72,15 @@ impl Settings {
             Some((v, _)) => v.get::<i64>()?.unwrap_or(DEFAULT_STREAM_IDLE_TIMEOUT_SECS),
             None => DEFAULT_STREAM_IDLE_TIMEOUT_SECS,
         };
-        Ok(Self { strings, timeout })
+        let rpc_timeout_ms = match config.try_get_value(RPC_TIMEOUT_OPTION)? {
+            Some((v, _)) => v.get::<i64>()?.unwrap_or(0),
+            None => 0,
+        };
+        Ok(Self {
+            strings,
+            timeout,
+            rpc_timeout_ms,
+        })
     }
     pub(crate) fn string(&self, name: &str) -> Option<String> {
         self.strings.get(name).cloned()
@@ -96,11 +107,31 @@ pub(crate) fn register(ext: &Extension) -> Result<()> {
         Update,
     )
     .default_value(DEFAULT_STREAM_IDLE_TIMEOUT_SECS.value(ext)?)
+    .register(ext)?;
+    CustomOptionBuilder::new(
+        RPC_TIMEOUT_OPTION,
+        "Per-attempt timeout in milliseconds for query/read RPCs; 0 uses SDK defaults",
+        i64::logical_type(ext)?,
+        Update,
+    )
+    .default_value(0_i64.value(ext)?)
     .register(ext)
 }
 pub fn get_config_string(bind: &BindInfo, name: &str) -> Option<String> {
     bind.settings.string(name)
 }
+pub(crate) fn rpc_attempt_timeout(bind: &BindInfo) -> Result<Option<std::time::Duration>> {
+    let ms = crate::bind_utils::get_named_int64(bind, "rpc_attempt_timeout_ms")
+        .unwrap_or(bind.settings.rpc_timeout_ms);
+    match ms {
+        0 => Ok(None),
+        1..=MAX_RPC_TIMEOUT_MS => Ok(Some(std::time::Duration::from_millis(ms as u64))),
+        _ => Err(duckdb_neo::Error::invalid_input(format!(
+            "rpc_attempt_timeout_ms must be between 0 and {MAX_RPC_TIMEOUT_MS}, got {ms}"
+        ))),
+    }
+}
+
 pub(crate) fn resolve_stream_timeout_policy(
     bind: &BindInfo,
 ) -> std::result::Result<StreamTimeoutPolicy, Box<dyn std::error::Error>> {

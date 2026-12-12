@@ -14,12 +14,15 @@ mod duck;
 mod error;
 mod params;
 mod query;
+mod query_plan;
 mod replacement;
 mod runtime;
 mod scalars;
 mod scan;
+mod scan_keys;
 mod schema;
 mod streaming;
+mod table_sql;
 mod tables;
 #[cfg(test)]
 mod test_support;
@@ -38,6 +41,7 @@ use duckdb_neo::{
 pub use query::SpannerQueryVTab;
 pub use scan::SpannerScanVTab;
 use std::fmt;
+pub use table_sql::SpannerTableSqlVTab;
 pub use tables::SpannerTablesVTab;
 /// A deterministic extension-registration failure.
 #[derive(Debug, Clone, Eq, PartialEq)]
@@ -106,7 +110,9 @@ pub fn register_spanner_extension(extension: &Extension) -> Result<(), Registrat
         };
     }
     table!(SpannerQueryVTab, "spanner_query_raw");
+    table!(query_plan::QueryPlan, "spanner_query_plan");
     table!(SpannerScanVTab, "spanner_scan");
+    table!(SpannerTableSqlVTab, "spanner_table_sql");
     table!(SpannerTablesVTab, "spanner_tables");
     table!(SpannerDdlVTab, "spanner_ddl_raw");
     table!(SpannerDdlAsyncVTab, "spanner_ddl_async_raw");
@@ -165,7 +171,7 @@ fn register_macros(extension: &Extension) -> Result<(), RegistrationError> {
                         param.default_value(Option::<bool>::None)
                     }
                     "max_parallelism" => param.default_value(Option::<i32>::None),
-                    "exact_staleness_secs" | "max_staleness_secs" => {
+                    "exact_staleness_secs" | "max_staleness_secs" | "rpc_attempt_timeout_ms" => {
                         param.default_value(Option::<i64>::None)
                     }
                     "statements" => {
@@ -182,18 +188,21 @@ fn register_macros(extension: &Extension) -> Result<(), RegistrationError> {
     }
     Ok(())
 }
+// MinGW cannot link aws-lc. Ring remains the explicit non-PQ provider
+// until a supported alternative passes all distribution targets.
+#[allow(deprecated)]
 fn ensure_rustls_crypto_provider() {
     let _ = rustls::crypto::ring::default_provider().install_default();
 }
 #[cfg(any(feature = "loadable-extension", feature = "static-extension"))]
-#[duckdb_neo::duckdb_entrypoint_c_api_v2(extension_name = "spanner", api_version = "v2.0.0")]
+#[duckdb_neo::duckdb_entrypoint_c_api_v2(extension_name = "spanner", api_version = "v2.0.1")]
 fn entrypoint(extension: &Extension) -> duckdb_neo::Result<()> {
     vtab_safety::guard_callback("spanner", "initialization", || {
         register_spanner_extension(extension).map_err(Into::into)
     })
     .map_err(|e| duckdb_neo::Error::invalid_input(e.to_string()))
 }
-/// Register the same native v2 entrypoint for an embedded DuckDB 2.0.0 client.
+/// Register the same native v2 entrypoint for an embedded DuckDB 2.0.1 client.
 /// Call before opening a DuckDB instance. This does not load a second backend.
 #[cfg(feature = "static-extension")]
 pub fn register_static_extension() -> duckdb_neo::Result<()> {

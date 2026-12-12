@@ -22,15 +22,15 @@ brew install cargo-sweep
 
 ## Known Issues and Limitations
 
-The local `0.5.0-alpha.1` migration targets DuckDB 2.0.0. It is an experimental
+The local `0.5.0-alpha.2` migration targets DuckDB 2.0.1. It is an experimental
 ABI and Rust API change, not a release or a stability promise.
 
-- This experimental branch targets exact DuckDB `v2.0.0` through
-  `duckdb-neo =0.20000.1` and its native C API v2 entrypoint. Configuration,
+- This experimental branch targets exact DuckDB `v2.0.1` through
+  `duckdb-neo =0.20001.0` and its native C API v2 entrypoint. Configuration,
   SQLLogicTest hosts and distribution metadata use that exact engine version.
-  Existing 1.5.6 artifacts are ABI-incompatible and must not be relabeled.
-  The Google Cloud client remains pinned separately; the engine migration does
-  not imply adoption of a newer client or support for new Spanner types.
+  Rebuild for 2.0.1. Artifacts for 1.5.6 or 2.0.0 cannot be relabeled.
+  The Google Cloud Spanner client is pinned to version 0.35.0 from the
+  upstream `release-20261111` revision.
 
 - Configuration access and result writes use public factory/context/value APIs;
   callback contexts are never retained. Bind copies settings, endpoint/TLS
@@ -114,7 +114,7 @@ exact annotated release-tag commit. Dispatch the **Stage Release Assets**
 workflow at that tag ref, providing the tag and source run ID. The workflow
 requires its dispatch ref, tag, source run, and empty draft release to agree on
 that commit, smoke-loads five platform artifacts on matching native DuckDB
-`v2.0.0` runners, packages each verified binary as the sole canonical member of
+`v2.0.1` runners, packages each verified binary as the sole canonical member of
 a platform ZIP, generates `SHA256SUMS` for those archives, and attaches them to
 the draft. Before upload, it creates GitHub/Sigstore build-provenance
 attestations for the six final ZIPs and `SHA256SUMS`. These attestations bind the
@@ -133,7 +133,7 @@ replaced by a release event; releases created outside this flow receive no
 automatic assets.
 
 Each platform archive includes its target platform in the asset name, for
-example `spanner-v2.0.0-linux_amd64.zip`. Every archive contains exactly one
+example `spanner-v2.0.1-linux_amd64.zip`. Every archive contains exactly one
 file named `spanner.duckdb_extension`. Keep that canonical filename when
 extracting it: DuckDB derives the extension initialization symbol from the
 filename. Verify the ZIP against `SHA256SUMS`, extract it into an empty
@@ -142,7 +142,7 @@ directory, and load that sole member without renaming it.
 Verify a downloaded release ZIP's GitHub provenance against this repository:
 
 ```bash
-gh attestation verify --repo apstndb/duckdb-spanner spanner-v2.0.0-linux_amd64.zip
+gh attestation verify --repo apstndb/duckdb-spanner spanner-v2.0.1-linux_amd64.zip
 ```
 
 This provenance attestation is separate from DuckDB extension signing. The
@@ -176,7 +176,7 @@ For a quick build-and-launch workflow:
 make duckdb
 ```
 
-`make duckdb` requires `DUCKDB_BIN` to report DuckDB `v2.0.0` and loads the extension into that CLI. Use `DUCKDB_BIN=/path/to/duckdb make duckdb` to select a specific CLI. `DUCKDB_VERSION=v2.0.0` is accepted as an explicit metadata value; other versions fail before the extension is built.
+`make duckdb` requires `DUCKDB_BIN` to report DuckDB `v2.0.1` and loads the extension into that CLI. Use `DUCKDB_BIN=/path/to/duckdb make duckdb` to select a specific CLI. `DUCKDB_VERSION=v2.0.1` is accepted as an explicit metadata value; other versions fail before the extension is built.
 
 ### Authentication
 
@@ -360,11 +360,92 @@ SELECT * FROM spanner_query(
 
 ### `spanner_scan`
 
-Reads all rows from a table using the Spanner Read API.
+Reads a table using the Spanner Read API. Pass points with `keys` and bounded ranges
+with `key_ranges`. Spanner reads their union once per matching row. By default a
+range includes its start and excludes its end.
+
+```sql
+SELECT Name FROM spanner_scan('Users', keys := [1, 9],
+    key_ranges := [{'start': 20, 'end': 30, 'end_closed': true}]);
+SELECT * FROM spanner_scan('Orders', keys := [{'Tenant': 7, 'OrderId': 42}]);
+```
+
+Use native DuckDB values matching the Spanner key types. A composite point or
+range endpoint requires a STRUCT with every primary-key column by its catalog
+name. Field order in DuckDB can differ from key order in Spanner. A NULL key
+component can match a nullable key column. Omitting both selectors or passing
+outer NULLs reads the whole table. An explicit empty list selects zero rows
+unless the other selector supplies points or ranges. Explicit selectors apply
+to primary keys. A secondary index can still be scanned on its own.
 
 ```sql
 SELECT * FROM spanner_scan('Users', index := 'UsersByName');
 ```
+
+### Experimental `spanner_query_plan`
+
+Request the Spanner optimizer plan without executing a normal query or
+collecting a runtime profile. For example, with a database configured:
+
+```sql
+SELECT plan_available, node_count, plan_json
+FROM spanner_query_plan('SELECT Id FROM Users WHERE Id = @p',
+                        params := '{"p":3}', rpc_attempt_timeout_ms := 5000);
+```
+
+The function sends a single-use read-only PLAN request. It accepts connection
+options, `priority`, a JSON parameter string (including `spanner_params` output)
+and the per-attempt timeout. It returns one row. If Spanner omits the plan,
+`plan_available` is false and both other columns are NULL. A present but
+empty plan has zero nodes. `plan_json` is VARCHAR containing the SDK's JSON
+representation. An RPC or stream error fails the statement.
+
+### Experimental `spanner_table_sql`
+
+Reads a GoogleSQL table through a single streaming SQL query and lets DuckDB
+push a limited set of filters into Spanner. It accepts a raw `table` or
+`schema.table` name; names are quoted as identifiers, and filter values are
+sent as typed parameters.
+
+```sql
+SELECT Name
+FROM spanner_table_sql('Users')
+WHERE Age > 21::BIGINT;
+
+-- Disable remote filtering for comparison or troubleshooting.
+SELECT Name
+FROM spanner_table_sql('Users', filter_pushdown := false)
+WHERE Age > 21::BIGINT;
+```
+
+DuckDB can offer `=`, `>` and `IN` predicates on direct GoogleSQL `INT64`
+columns with non-NULL `BIGINT` constants. For example, `WHERE TenantId = 1
+AND Id IN (1, 3, 7)` can use both columns in the remote query. The limit is
+12 constants per offered list and 64 distinct columns per scan. DuckDB can
+fold constants, rewrite lists or keep a predicate local. Accepted predicates
+are combined with `AND`. Remaining predicates run locally. Remote errors propagate,
+including after a predicate was accepted. There is no unfiltered fallback.
+
+Connection options and session defaults, `dialect`, `priority`, the four timestamp
+bound options, `rpc_attempt_timeout_ms` and `spanner_stream_idle_timeout_secs` work as for `spanner_scan`.
+An explicitly selected or detected PostgreSQL database is rejected. This source
+does not accept `index`, partitioning, Data Boost or arbitrary SQL/parameter
+options. It requests all discovered columns remotely and converts only the
+projected output locally. It makes no promise about Spanner index selection or
+performance improvement. `spanner_scan` continues to use the Read API, and
+replacement scans continue to resolve to `spanner_scan`.
+
+The native v2 filter contract removes accepted conditions from DuckDB's local
+filter, so acceptance is deliberately narrow. Each bound scan owns its filter
+state; prepared executions are rebound when the engine cannot reuse the plan.
+The complete result metadata must match the discovered column names, order and
+types before any rows or a successful empty result are published, including
+columns removed from the local projection by accepted filters.
+The shared streaming path cancels remote work when its result is dropped or its
+idle timeout expires. The public callback API provides no separate safe
+connection-interrupt handle. Unsupported or malformed remote schema metadata
+fails closed, including the `STRING(0)` view metadata returned by some emulator
+versions. These are experimental capability limits, not a stability guarantee.
 
 ### Optional VARIANT results
 
@@ -392,7 +473,7 @@ DuckDB may also promote native operands to VARIANT when combining them with
 VARIANT values in `CASE`, `COALESCE`, or set operations. Cast/extract explicitly
 when the combined expression needs a particular native type.
 
-On DuckDB 2.0.0, both `value::JSON` and `to_json(value)` serialize VARIANT
+On DuckDB 2.0.1, both `value::JSON` and `to_json(value)` serialize VARIANT
 objects/arrays as JSON. A standalone VARIANT null serializes as SQL NULL,
 including when it came from JSON `null`; serialization cannot recover its origin.
 
@@ -411,7 +492,7 @@ is an implicit extension setting.
 These are output wrappers; scalar parameter helpers and `COPY ... FORMAT spanner`
 do not infer Spanner types from VARIANT. Cast to explicitly known native types or
 use native results for writes. Export compatibility also depends on the value:
-DuckDB 2.0.0 cannot export an INTERVAL-valued VARIANT as Parquet VARIANT.
+DuckDB 2.0.1 cannot export an INTERVAL-valued VARIANT as Parquet VARIANT.
 
 ### Replacement Scan
 
@@ -459,6 +540,18 @@ wait forever for a stalled Spanner endpoint.
   `1` through `31536000` seconds to override it, or set it to `0` to disable the
   stream idle timeout. This is an idle policy, not a statement-wide deadline.
 
+Set `spanner_rpc_attempt_timeout_ms` for a session or pass
+`rpc_attempt_timeout_ms` on a query, plan, scan or `spanner_table_sql` call. The deadline applies separately
+to query PLAN, partition planning, each partition's execution, and serial
+reads or queries (including an automatic fallback). Catalog discovery and
+transaction creation retain their existing bounds. SDK retries can span more
+than one attempt. The next-batch idle timer remains independent.
+
+For `spanner_query` and `spanner_scan`, DuckDB can request progress for
+each execution. Completed partitions each contribute one unit, with a final
+unit for draining buffered rows. This does not estimate the number of rows
+or the time remaining. Serial reads report completion only at end of stream.
+
 An expired foreground wait returns a timeout error and cancels the submitted
 runtime work; it is never reported as a clean end of stream. Disabling the idle
 timer does not alter producer errors or an already-latched timeout. DDL keeps
@@ -484,6 +577,7 @@ Session-level defaults can be set via `SET` statements. These are used when the 
 | `spanner_tls_client_key_file` | VARCHAR | Experimental Omni mTLS private key PEM file; paired with the client certificate |
 | `spanner_tls_server_name` | VARCHAR | Experimental Omni TLS verification/SNI name override |
 | `spanner_stream_idle_timeout_secs` | BIGINT | Per-next-batch query/scan idle timeout in seconds (default `900`, `0` disables, maximum `31536000`) |
+| `spanner_rpc_attempt_timeout_ms` | BIGINT | Per-attempt query/read RPC timeout in milliseconds (default `0` uses SDK defaults, maximum `31536000000`) |
 
 ### Database Resolution
 
@@ -530,6 +624,7 @@ Both functions accept the following named parameters:
 | `max_staleness_secs` | BIGINT | | Read with bounded staleness (at most N seconds ago) |
 | `read_timestamp` | VARCHAR | | Read at a specific timestamp ([RFC 3339](https://datatracker.ietf.org/doc/html/rfc3339), e.g., `'2024-01-15T10:30:00Z'`) |
 | `min_read_timestamp` | VARCHAR | | Read at a timestamp no earlier than this ([RFC 3339](https://datatracker.ietf.org/doc/html/rfc3339)) |
+| `rpc_attempt_timeout_ms` | BIGINT | (config) | Per-attempt query/read RPC deadline in milliseconds. Zero selects the SDK default. |
 | `priority` | VARCHAR | | Request priority: `'low'`, `'medium'`, or `'high'` |
 
 At most one timestamp bound parameter can be specified. If none is set, Spanner uses a [strong read](https://cloud.google.com/spanner/docs/timestamp-bounds#strong) (the default).
@@ -547,6 +642,8 @@ When both `parallelism_mode` and `use_parallelism` are supplied, `parallelism_mo
 | Parameter | Type | Description |
 |-----------|------|-------------|
 | `index` | VARCHAR | Secondary index name to use for the read |
+| `keys` | LIST or ARRAY | Individual scalar or named STRUCT primary keys |
+| `key_ranges` | LIST or ARRAY of STRUCT | Full `start` and `end` keys, optional BOOLEAN `start_closed` (default true) and `end_closed` (default false) |
 | `dialect` | VARCHAR | Database dialect: `'googlesql'` or `'postgresql'` (auto-detected if omitted) |
 
 `spanner_tables` accepts the same `dialect` parameter. An explicit value bypasses metadata discovery; invalid values fail rather than falling back to a guess.
@@ -649,10 +746,24 @@ Options:
 | `endpoint_mode` | VARCHAR | (config) | `default`, `emulator`, `custom`, or `omni` |
 | `dialect` | VARCHAR | (auto-detected) | Database dialect: `'googlesql'` or `'postgresql'`; bypasses metadata discovery |
 | `mode` | VARCHAR | `insert_or_update` | Mutation mode: `insert`, `update`, `insert_or_update`, or `replace` |
+| `write_timeout_ms` | VARCHAR | `0` | Shared writing deadline in milliseconds (0 disables it, maximum 31536000000) |
 | `mutation_batch_size` | VARCHAR | `1000` | Maximum rows per Spanner commit (1 to 80,000) |
 | `columns` | VARCHAR[] | (none) | Target Spanner column names in source-column order |
 
 `mutation_batch_size` must be between 1 and 80,000. The upper bound matches Spanner's absolute mutations-per-commit ceiling, not a generally safe row count: each affected cell and secondary index entry counts toward that ceiling. Wide or indexed tables need a lower value. The mutation buffer grows with actual input rather than reserving the requested size up front.
+
+For example, `write_timeout_ms '30000'` gives the writing phase a 30-second
+budget after setup. This includes time between batches. The extension checks
+the deadline before sending each batch and stops waiting for an in-flight
+commit when it expires. It cannot roll back confirmed batches or determine
+whether an in-flight commit succeeded. Check the destination before retrying.
+This option does not forward a DuckDB interrupt to the Spanner RPC.
+
+Add `RETURN_STATS` to the COPY options to return DuckDB's statistics row.
+Its `count` is the number of input mutations in confirmed commits, including
+repeated upserts. An empty COPY returns zero. DuckDB reports `file_size_bytes`
+as zero for the remote destination. A failed COPY reports partial progress
+through the error.
 
 Flush boundaries may produce commits smaller than the cap. Each batch commits independently; COPY is not atomic across batches. After writing begins, an error reports `rows_written` for confirmed commits and states that earlier batches remain committed. A cancellation or deadline can leave the final batch's write outcome unknown. The default `insert_or_update` mode is idempotent and remains the safest choice when retrying after a partial failure.
 
@@ -726,6 +837,21 @@ non-NULL type name for an INTERVAL envelope, and
 ```sql
 spanner_typed(NULL, 'INT64')    -- {"value":null,"type":"INT64"}
 spanner_typed('abc', 'STRING')  -- {"value":"abc","type":"STRING"}
+```
+
+### GoogleSQL PROTO and ENUM parameters
+
+Use the fully qualified type name from the database's proto bundle. PROTO
+takes standard base64 for serialized message bytes (the empty string encodes
+an empty message). ENUM takes a signed 32-bit numeric enum value. Arrays
+preserve element type names, NULL elements and empty lists. A typed SQL NULL
+is distinct from an empty message or an empty array.
+
+```sql
+SELECT * FROM spanner_query_raw('SELECT @message, @status', params := json_object(
+    'message', spanner_typed(from_hex('0801'), 'PROTO<example.Message>')::JSON,
+    'status', spanner_typed(1, 'ENUM<example.Status>')::JSON
+)::VARCHAR);
 ```
 
 ### Plain Values
@@ -834,6 +960,10 @@ policy described above.
 
 ### SQLLogicTest (primary)
 
+Use Python 3.13 for the test environment (for example, `make configure PYTHON_BIN=python3.13`).
+The amd64 jobs use Spanner Emulator 1.5.61. Its image is amd64-only, so
+native arm64 tests use 1.5.60. Both images are pinned by digest.
+
 Extension CI SQLLogicTest files live in `test/sql/`. `make test` (alias for `make test_release`) builds the loadable extension, starts or reuses the Spanner emulator, seeds the test database (`tests/setup_sqllogic_db.sh`), and runs all `test/sql/*.test` files.
 
 ```bash
@@ -845,10 +975,10 @@ make test               # alias for test_release
 Requires Docker (Colima on macOS). Emulator tests use `SPANNER_EMULATOR_HOST` (default `localhost:9010`).
 
 `make test_peg_parser` runs a checked mirror of the full SQLLogicTest suite on
-exact DuckDB `v2.0.0`, which uses PEG by default. It does not call the removed
+exact DuckDB `v2.0.1`, which uses PEG by default. It does not call the removed
 1.x activation procedure or claim two-parser coverage. `make test_duckdb_compatibility`
 verifies both load orders with exact-version core `autocomplete` in fresh
-processes, then verifies rejection of the 2.0 artifact by an exact 1.5.6 host
+processes, then verifies rejection of the 2.0.1 artifact by exact 1.5.6 and 2.0.0 hosts
 without metadata-mismatch opt-in.
 
 Community Extensions builds can set `DUCKDB_SPANNER_OFFLINE_TESTS=1` through
@@ -888,7 +1018,7 @@ or a Spanner connection:
 cargo run --features static-extension --example owned_parameters
 ```
 
-The static mode must link the exact DuckDB 2.0.0 engine; repository tests and this
+The static mode must link the exact DuckDB 2.0.1 engine; repository tests and this
 example obtain it from the bundled dev dependency. `loadable-extension` and
 `static-extension` are mutually exclusive build modes. The classic driver's
 incomplete composite `Value::data_type` path is not used for these parameters.
@@ -951,6 +1081,8 @@ This extension registers the following names into the global DuckDB namespace.
 | `spanner_query` | table macro | Wraps `spanner_query_raw` with ergonomic params (see [Table Functions](#table-functions)) |
 | `spanner_query_raw` | table function | Execute Spanner SQL (see [Low-Level Table Function](#spanner_query_raw----low-level-table-function)) |
 | `spanner_scan` | table function | Read a Spanner table (see [Table Functions](#table-functions)) |
+| `spanner_query_plan` | table function | Experimental single-use Spanner PLAN request and optional JSON plan |
+| `spanner_table_sql` | table function | Experimental GoogleSQL table source with typed INT64 filter pushdown |
 | `spanner_tables` | table function | List Spanner tables or views from `INFORMATION_SCHEMA.TABLES` |
 | `"spanner:Table"` | replacement scan | Shorthand for `spanner_scan('Table')` using configured session defaults |
 | `spanner_ddl` | table macro | Execute DDL synchronously (see [`spanner_ddl`](#spanner_ddl)) |
@@ -978,6 +1110,7 @@ This extension registers the following names into the global DuckDB namespace.
 | `spanner_tls_client_key_file` | VARCHAR | Experimental Omni mTLS private key PEM file |
 | `spanner_tls_server_name` | VARCHAR | Experimental Omni verification/SNI name override |
 | `spanner_stream_idle_timeout_secs` | BIGINT | Query/scan idle timeout seconds (default `900`, `0` disables, maximum `31536000`) |
+| `spanner_rpc_attempt_timeout_ms` | BIGINT | Per-attempt query/read RPC timeout in milliseconds (default `0` uses SDK defaults, maximum `31536000000`) |
 
 ### Convenience Macro Pattern
 

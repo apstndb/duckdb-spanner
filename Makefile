@@ -24,9 +24,14 @@ EXTENSION := spanner.duckdb_extension
 METADATA_SCRIPT := extension-ci-tools/scripts/append_extension_metadata.py
 DUCKDB_VERSION_CHECK := scripts/check-duckdb-version.sh
 EMULATOR_NAME := spanner-emulator
-EMULATOR_IMAGE := gcr.io/cloud-spanner-emulator/emulator:1.5.56@sha256:18a56fd557011e50e1733a9232e8d17ec9bdd7e51f6cf7660f14c234479f4f36
+# 1.5.61 is amd64-only. Keep native arm64 on the last multi-arch index.
+ifneq ($(filter arm64 aarch64,$(ARCH)),)
+EMULATOR_IMAGE := gcr.io/cloud-spanner-emulator/emulator:1.5.60@sha256:7188cd12d9a343a174742dce4145f0940af6de678c97101b832315259a4f6579
+else
+EMULATOR_IMAGE := gcr.io/cloud-spanner-emulator/emulator:1.5.61@sha256:70ec012f4c286ba2e7d5f38b81d1e2ddc6aef215553cbbad9239c194068a1b55
+endif
 # This is the compile-time ABI target, not a caller-selectable metadata value.
-override DUCKDB_TARGET_VERSION := v2.0.0
+override DUCKDB_TARGET_VERSION := v2.0.1
 DUCKDB_TEST_HOST_VERSION := $(patsubst v%,%,$(DUCKDB_TARGET_VERSION))
 # The unstable extension ABI must not follow PyPI's latest DuckDB release.
 # Keep new virtualenvs and reused test environments on the compiled target.
@@ -266,6 +271,7 @@ test_extension_loader_rejection: ensure-pinned-duckdb-test-host release
 	@$(MISMATCH_DUCKDB_PYTHON) scripts/check_extension_rejects_mismatched_host.py build/release/$(EXTENSION_NAME).duckdb_extension --expected-host-version $(DUCKDB_MISMATCH_TEST_VERSION) --expected-artifact-version $(DUCKDB_TEST_HOST_VERSION)
 
 test_duckdb_compatibility: test_extension_load_order test_extension_loader_rejection
+	@$(MAKE) --no-print-directory test_extension_loader_rejection DUCKDB_MISMATCH_TEST_VERSION=2.0.0
 
 # Community Extensions builds cannot provision the Spanner emulator. Their
 # descriptor sets this variable through test_config so the standard

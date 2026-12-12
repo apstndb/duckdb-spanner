@@ -1,0 +1,4 @@
+syntax = "proto3";
+package featureprobe;
+message Message { int32 value = 1; }
+enum Status { UNKNOWN = 0; ACTIVE = 1; NEGATIVE = -1; }

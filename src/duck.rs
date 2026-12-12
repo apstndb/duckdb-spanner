@@ -5,14 +5,14 @@
 //! DuckDB types. Borrowed contexts/chunks never enter bind or execution state.
 use duckdb_neo::{
     DuckDBType, Parameters, ToValue,
-    bind_arguments::BindArgument,
+    bind_arguments::BindArguments,
     connection::{Context, FFILink},
-    data_chunk::{DataChunk, DataChunkRef},
+    data_chunk::DataChunk,
     logical_type::{LogicalType, LogicalTypeID},
     signature::{FunctionParameter, FunctionParameterKind, SignatureBuilder},
     table_function::{
-        BindFunctionHandle, ExecColumnInfo, InitColumnData, TableFunctionBuilder,
-        TableFunctionCallbacks,
+        BindFunctionHandle, ExecColumnInfo, InitColumnData, PushdownData,
+        TableFilterPushdownCallbacks, TableFunctionBuilder, TableFunctionCallbacks,
     },
     value::Value as NeoValue,
 };
@@ -398,10 +398,17 @@ pub struct BindInfo<'a> {
     handle: BindFunctionHandle<'a>,
     params: Vec<Value>,
     named: Vec<(String, Value)>,
+    dynamic: Vec<(String, NeoValue)>,
 }
 impl BindInfo<'_> {
     pub fn get_parameter(&self, i: usize) -> Value {
         self.params[i].clone()
+    }
+    pub fn dynamic_parameter(&self, name: &str) -> Option<&NeoValue> {
+        self.dynamic
+            .iter()
+            .find(|(n, _)| n == name)
+            .map(|(_, value)| value)
     }
     pub fn get_named_parameter(&self, name: &str) -> Option<Value> {
         self.named
@@ -417,7 +424,56 @@ impl BindInfo<'_> {
         self.handle.set_cardinality(n as usize, exact)
     }
 }
+// Execution-local, including repeated runs of one prepared statement. The
+// producer only counts completed remote partitions. Reserve one final unit
+// for draining buffered rows, so errors/early LIMIT never report full success.
+#[derive(Default)]
+pub struct ScanProgress {
+    total: std::sync::atomic::AtomicUsize,
+    done: std::sync::atomic::AtomicUsize,
+    drained: std::sync::atomic::AtomicBool,
+}
+impl ScanProgress {
+    pub fn begin(&self, n: usize) {
+        use std::sync::atomic::Ordering::Relaxed;
+        self.done.store(0, Relaxed);
+        self.total.store(n, Relaxed);
+    }
+    pub fn complete_partition(&self) {
+        self.done.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+    pub fn finish(&self) {
+        self.drained
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+    fn fraction(&self) -> f64 {
+        use std::sync::atomic::Ordering::Relaxed;
+        if self.drained.load(Relaxed) {
+            return 1.0;
+        }
+        let total = self.total.load(Relaxed);
+        self.done.load(Relaxed).min(total) as f64 / (total as f64 + 1.0)
+    }
+}
+#[test]
+fn progress_is_per_execution_and_only_finishes_after_drain() {
+    let p = ScanProgress::default();
+    assert_eq!(p.fraction(), 0.);
+    p.begin(3);
+    std::thread::scope(|s| {
+        for _ in 0..3 {
+            s.spawn(|| p.complete_partition());
+        }
+    });
+    assert_eq!(p.fraction(), 0.75);
+    p.begin(0);
+    assert_eq!(p.fraction(), 0.);
+    p.finish();
+    assert_eq!(p.fraction(), 1.);
+    assert_eq!(ScanProgress::default().fraction(), 0.);
+}
 pub struct InitInfo<'a> {
+    pub progress: Option<&'a std::sync::Arc<ScanProgress>>,
     pub context: &'a Context,
     bind: &'a dyn std::any::Any,
     columns: Vec<usize>,
@@ -436,7 +492,7 @@ impl InitInfo<'_> {
         self.columns.iter().map(|i| *i as u64).collect()
     }
     pub fn set_max_threads(&self, n: usize) {
-        // Global init supplies one worker. A future core must not silently
+        // Neo's default is one worker. A future core must not silently
         // request parallel callback execution that this adapter cannot honor.
         assert_eq!(n, 1, "Spanner v2 table adapter supports one worker");
     }
@@ -455,13 +511,13 @@ impl<'a, T: VTab> TableFunctionInfo<'a, T> {
 }
 // The owned variant lets conversion tests exercise the same Neo vectors without
 // synthesizing or retaining a callback Context. Release builds have one variant.
-enum ChunkStorage<'a> {
-    Borrowed(DataChunkRef<'a>),
+enum ChunkStorage<'a, 'chunk> {
+    Borrowed(&'a mut DataChunk<'chunk>),
     #[cfg(test)]
-    Owned(DataChunk<'a>),
+    Owned(DataChunk<'chunk>),
 }
-impl<'a> std::ops::Deref for ChunkStorage<'a> {
-    type Target = DataChunkRef<'a>;
+impl<'a, 'chunk> std::ops::Deref for ChunkStorage<'a, 'chunk> {
+    type Target = DataChunk<'chunk>;
     fn deref(&self) -> &Self::Target {
         match self {
             Self::Borrowed(chunk) => chunk,
@@ -470,7 +526,7 @@ impl<'a> std::ops::Deref for ChunkStorage<'a> {
         }
     }
 }
-impl ChunkStorage<'_> {
+impl ChunkStorage<'_, '_> {
     fn vector_mut(
         &mut self,
         col: usize,
@@ -482,13 +538,16 @@ impl ChunkStorage<'_> {
         }
     }
 }
-pub struct DataChunkHandle<'a> {
-    chunk: ChunkStorage<'a>,
+pub struct DataChunkHandle<'a, 'chunk> {
+    chunk: ChunkStorage<'a, 'chunk>,
     pub context: &'a dyn FFILink,
 }
-impl<'a> DataChunkHandle<'a> {
+impl<'a, 'chunk> DataChunkHandle<'a, 'chunk> {
     #[cfg(test)]
-    pub fn new(context: &'a impl FFILink, types: &[LogicalTypeHandle]) -> Self {
+    pub fn new(
+        context: &'a duckdb_neo::connection::Connection,
+        types: &[LogicalTypeHandle],
+    ) -> Self {
         let types = types
             .iter()
             .map(|ty| ty.build(context))
@@ -528,7 +587,7 @@ impl<'a> DataChunkHandle<'a> {
         Ok(())
     }
     pub fn write(&mut self, col: usize, row: usize, value: NeoValue) -> duckdb_neo::Result<()> {
-        self.chunk.vector_mut(col)?.write_value_slow(row, value)
+        self.chunk.vector_mut(col)?.write_value_slow(row, &value)
     }
     pub fn set<T: ToValue>(&mut self, col: usize, row: usize, value: T) -> duckdb_neo::Result<()> {
         self.write(col, row, value.value(self.context)?)
@@ -551,6 +610,19 @@ pub trait VTab: Send + Sync + 'static {
     fn supports_pushdown() -> bool {
         false
     }
+    fn reports_progress() -> bool {
+        false
+    }
+    fn supports_filter_pushdown() -> bool {
+        false
+    }
+    fn pushdown_filter(
+        _bind: &Self::BindData,
+        _context: &Context,
+        _data: PushdownData<'_>,
+    ) -> CallbackResult<()> {
+        Ok(())
+    }
 }
 struct TableAdapter<T> {
     marker: PhantomData<T>,
@@ -562,45 +634,71 @@ fn error(e: Box<dyn Error>) -> duckdb_neo::Error {
 }
 impl<T: VTab> TableFunctionCallbacks for TableAdapter<T> {
     type BindData = T::BindData;
-    type GlobalState = ();
+    type GlobalState = std::sync::Arc<ScanProgress>;
     type LocalState = T::InitData;
     fn bind(
         &self,
         ctx: &Context,
-        args: Vec<BindArgument>,
+        args: BindArguments<'_>,
         handle: BindFunctionHandle<'_>,
     ) -> duckdb_neo::Result<T::BindData> {
         let positional = T::parameters().unwrap_or_default().len();
         let names = T::named_parameters().unwrap_or_default();
-        let mut values = Vec::with_capacity(args.len());
-        for arg in args {
-            let Some(value) = arg.value else {
+        let mut values = Vec::with_capacity(args.len()?);
+        for arg in args.iter()? {
+            let Some(value) = arg.value()? else {
                 return Err(duckdb_neo::Error{code:duckdb_neo::error::DuckDBError::QueryParameterNotResolved,message:"Spanner table arguments must be constant; prepared parameters are resolved at execution".into()});
             };
-            values.push(Value::from_neo(value)?);
+            values.push(value);
         }
-        let named = values
-            .split_off(positional)
+        let mut named = Vec::new();
+        let mut dynamic = Vec::new();
+        for (value, (name, ty)) in values.split_off(positional).into_iter().zip(names) {
+            if ty.id() == LogicalTypeId::Any {
+                if !value.is_null()? {
+                    dynamic.push((name, value));
+                }
+            } else {
+                named.push((name, Value::from_neo(value)?));
+            }
+        }
+        let params = values
             .into_iter()
-            .zip(names)
-            .map(|(v, (n, _))| (n, v))
-            .collect();
+            .map(Value::from_neo)
+            .collect::<duckdb_neo::Result<_>>()?;
         crate::vtab_safety::guard_callback("SpannerTable", "bind", || {
             T::bind(&BindInfo {
                 context: ctx,
                 settings: crate::config::Settings::read(ctx)?,
                 handle,
-                params: values,
+                params,
                 named,
+                dynamic,
             })
         })
         .map_err(error)
     }
+    fn init_global_state(
+        &self,
+        _: &Context,
+        _: &T::BindData,
+        _: InitColumnData<'_>,
+    ) -> duckdb_neo::Result<Option<Self::GlobalState>> {
+        Ok(T::reports_progress().then(Default::default))
+    }
+    fn progress(
+        &self,
+        _: &Context,
+        _: &T::BindData,
+        progress: Option<&Self::GlobalState>,
+    ) -> duckdb_neo::Result<Option<f64>> {
+        Ok(progress.map(|p| p.fraction()))
+    }
     fn init_local_state(
         &self,
-        bind: &T::BindData,
-        _: Option<&()>,
         ctx: &Context,
+        bind: &T::BindData,
+        progress: Option<&Self::GlobalState>,
         columns: InitColumnData<'_>,
     ) -> duckdb_neo::Result<Option<T::InitData>> {
         let indices = (0..columns.count()?)
@@ -611,6 +709,7 @@ impl<T: VTab> TableFunctionCallbacks for TableAdapter<T> {
                 context: ctx,
                 bind,
                 columns: indices,
+                progress,
                 #[cfg(test)]
                 extra: self.extra.as_deref(),
             })
@@ -618,21 +717,13 @@ impl<T: VTab> TableFunctionCallbacks for TableAdapter<T> {
         .map(Some)
         .map_err(error)
     }
-    fn init_global_state(
-        &self,
-        _: &T::BindData,
-        _: &Context,
-        _: InitColumnData<'_>,
-    ) -> duckdb_neo::Result<(Option<()>, Option<usize>)> {
-        Ok((None, Some(1)))
-    }
     fn exec(
         &self,
-        bind: &T::BindData,
-        _: Option<&()>,
-        init: Option<&mut T::InitData>,
         ctx: &Context,
-        output: DataChunkRef<'_>,
+        bind: &T::BindData,
+        init: Option<&mut T::InitData>,
+        _: Option<&Self::GlobalState>,
+        output: &mut DataChunk<'_>,
         _: ExecColumnInfo<'_>,
     ) -> duckdb_neo::Result<()> {
         let init =
@@ -645,6 +736,19 @@ impl<T: VTab> TableFunctionCallbacks for TableAdapter<T> {
                     context: ctx,
                 },
             )
+        })
+        .map_err(error)
+    }
+}
+impl<T: VTab> TableFilterPushdownCallbacks for TableAdapter<T> {
+    fn pushdown_filter(
+        &self,
+        context: &Context,
+        bind: &T::BindData,
+        data: PushdownData<'_>,
+    ) -> duckdb_neo::Result<()> {
+        crate::vtab_safety::guard_callback("SpannerTable", "filter pushdown", || {
+            T::pushdown_filter(bind, context, data)
         })
         .map_err(error)
     }
@@ -670,8 +774,18 @@ fn table_builder<T: VTab>(
                 .default_value(Option::<String>::None),
         );
     }
-    Ok(TableFunctionBuilder::new(name, signature, callback)
-        .with_projection_pushdown(T::supports_pushdown()))
+    let builder = TableFunctionBuilder::new(name, signature, callback)
+        .with_projection_pushdown(T::supports_pushdown());
+    let builder = if T::reports_progress() {
+        builder.with_progress()
+    } else {
+        builder
+    };
+    Ok(if T::supports_filter_pushdown() {
+        builder.with_filter_pushdown()
+    } else {
+        builder
+    })
 }
 pub fn register<T: VTab>(
     ext: &duckdb_neo::extension::Extension,

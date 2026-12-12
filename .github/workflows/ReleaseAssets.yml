@@ -22,7 +22,7 @@ concurrency:
   cancel-in-progress: false
 
 env:
-  DUCKDB_VERSION: v2.0.0
+  DUCKDB_VERSION: v2.0.1
   EXTENSION_NAME: spanner
 
 jobs:
@@ -102,13 +102,11 @@ jobs:
             exit 1
           fi
 
-          expected=$(printf '%s\n' \
-            spanner-v2.0.0-extension-linux_amd64 \
-            spanner-v2.0.0-extension-linux_arm64 \
-            spanner-v2.0.0-extension-osx_amd64 \
-            spanner-v2.0.0-extension-osx_arm64 \
-            spanner-v2.0.0-extension-windows_amd64 \
-            spanner-v2.0.0-extension-windows_amd64_mingw | sort)
+          expected=$(
+            for platform in linux_amd64 linux_arm64 osx_amd64 osx_arm64 windows_amd64 windows_amd64_mingw; do
+              printf '%s-%s-extension-%s\n' "$EXTENSION_NAME" "$DUCKDB_VERSION" "$platform"
+            done | sort
+          )
           artifacts_json=$(gh api \
             "repos/$GH_REPO/actions/runs/$SOURCE_RUN_ID/artifacts?per_page=100")
           active_artifacts=$(jq -c \
@@ -121,14 +119,16 @@ jobs:
             exit 1
           fi
           if ! jq -e '
-            length == 6 and
+            def positive_integer: type == "number" and . > 0 and floor == .;
+            length == 6 and (map(.id) | unique | length) == 6 and
             all(.[];
-              (.id | type) == "number" and
+              (.id | positive_integer) and
+              (.size_in_bytes | positive_integer) and
               (.digest | type) == "string" and
               (.digest | test("^sha256:[0-9a-f]{64}$"))
             )
           ' <<<"$active_artifacts" >/dev/null; then
-            echo 'Source artifacts must have six unique IDs and SHA-256 digests.' >&2
+            echo 'Source artifacts require six unique positive IDs, nonzero sizes and SHA-256 digests.' >&2
             exit 1
           fi
 
@@ -205,10 +205,10 @@ jobs:
           python scripts/check-release-asset-metadata.py
           release-candidate/spanner.duckdb_extension ${{ matrix.platform }}
 
-      - name: Install DuckDB v2.0.0
+      - name: Install matching DuckDB
         if: matrix.validation == 'load'
         shell: bash
-        run: python -m pip install --disable-pip-version-check 'duckdb==2.0.0'
+        run: python -m pip install --disable-pip-version-check "duckdb==${DUCKDB_VERSION#v}"
 
       - name: Load and exercise the exact release bytes
         if: matrix.validation == 'load'

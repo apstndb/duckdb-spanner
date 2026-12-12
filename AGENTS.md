@@ -26,7 +26,7 @@ make test_debug                # debug build + tests
 
 On macOS with Colima, set `DOCKER_HOST=unix://$HOME/.colima/default/docker.sock` if Docker is not on the default socket.
 
-Tests live in `test/sql/` (SQLLogicTest format): `spanner_smoke.test`, `spanner_query.test`, `spanner_scan.test`, `spanner_scalars.test`, `spanner_params.test`, `spanner_tables.test`, `spanner_replacement_scan.test`, `spanner_ddl.test`, `spanner_copy.test`, `spanner_variant.test`. The runner loads the built extension via `--external-extension build/release/spanner.duckdb_extension`. Use `require spanner` in tests to load it. Emulator tests use `SPANNER_EMULATOR_HOST` (default `localhost:9010`) and `SET allow_extensions_metadata_mismatch=true` when loading via `--external-extension`.
+Tests live in `test/sql/` (SQLLogicTest format): `spanner_smoke.test`, `spanner_query.test`, `spanner_scan.test`, `spanner_scalars.test`, `spanner_params.test`, `spanner_tables.test`, `spanner_replacement_scan.test`, `spanner_ddl.test`, `spanner_copy.test`, `spanner_variant.test`, `spanner_table_sql.test`. The runner loads the built extension via `--external-extension build/release/spanner.duckdb_extension`. Use `require spanner` in tests to load it. Emulator tests use `SPANNER_EMULATOR_HOST` (default `localhost:9010`) and `SET allow_extensions_metadata_mismatch=true` when loading via `--external-extension`.
 
 **Run shared-emulator tests serially.** Only one of `make test`, `make test_release`, or `make test_debug` should hit the shared Spanner emulator at a time; concurrent runs cause flaky `Session not found` errors. Rust integration tests use testcontainers-managed emulators and can run independently. For a clean slate: `make emulator-stop && make emulator-start`.
 
@@ -37,7 +37,7 @@ Docker (Colima on macOS) must be running. `RUST_TEST_THREADS=4` is set in `.carg
 
 ## Architecture
 
-- **Table functions**: `spanner_query` (SQL), `spanner_scan` (Read API), `spanner_ddl`/`spanner_ddl_async`, `spanner_operations`, `spanner_tables`
+- **Table functions**: `spanner_query` (SQL), `spanner_query_plan` (read-only PLAN), `spanner_scan` (Read API), experimental `spanner_table_sql` (GoogleSQL SQL with narrow native INT64 filter pushdown), `spanner_ddl`/`spanner_ddl_async`, `spanner_operations`, `spanner_tables`
 - **Scalar functions**: `spanner_value`, `spanner_typed`, `spanner_params`, `interval_to_iso8601` (native v2 scalar callback; replaces former SQL macros)
 - **COPY TO**: `FORMAT spanner` via DuckDB Copy Function C API
 - **Config options**: registered via DuckDB Config Options C API (`src/config.rs`)
@@ -82,7 +82,7 @@ PG table names cannot start with `pg_` prefix.
 
 ## Experimental DuckDB 2 C API v2 migration
 
-The native backend is `duckdb-neo =0.20000.1`, engine 2.0.0. Existing 1.5.6 artifacts remain ABI-incompatible; never relabel them. Rust tests use `--features static-extension` to invoke the same v2 entrypoint through DuckDB's static descriptor. The classic duckdb-rs dev dependency is only a client driving those tests. Loadable builds use `--features loadable-extension`; these two features are mutually exclusive. Check both production and test modes:
+The native backend is `duckdb-neo =0.20001.0`, engine 2.0.1. Existing 1.5.6 and 2.0.0 artifacts remain ABI-incompatible; never relabel them. Rust tests use `--features static-extension` to invoke the same v2 entrypoint through DuckDB's static descriptor. The classic duckdb-rs dev dependency is only a client driving those tests. Loadable builds use `--features loadable-extension`; these two features are mutually exclusive. Check both production and test modes:
 
 ```sh
 cargo clippy --lib --features loadable-extension -- -D warnings

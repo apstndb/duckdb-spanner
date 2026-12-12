@@ -116,10 +116,10 @@ jobs:
     name: Build extension binaries
     needs: changes
     if: ${{ needs.changes.outputs.run_distribution == 'true' }}
-    uses: duckdb/extension-ci-tools/.github/workflows/_extension_distribution.yml@ebdcc1961780b0ce1272a0d7637dc58447c34885 # ebdcc1961780b0ce1272a0d7637dc58447c34885
+    uses: duckdb/extension-ci-tools/.github/workflows/_extension_distribution.yml@4c3c4463a86d93024997b0c6d6af2162bf3a191b # 4c3c4463a86d93024997b0c6d6af2162bf3a191b
     with:
-      duckdb_version: v2.0.0
-      ci_tools_version: ebdcc1961780b0ce1272a0d7637dc58447c34885
+      duckdb_version: v2.0.1
+      ci_tools_version: 4c3c4463a86d93024997b0c6d6af2162bf3a191b
       extension_name: spanner
       extra_toolchains: rust;python3
       reduced_ci_mode: ${{ needs.changes.outputs.reduced_ci_mode }}
@@ -135,8 +135,8 @@ jobs:
     name: SQLLogicTest
     needs: changes
     if: ${{ needs.changes.outputs.run_emulator == 'true' }}
-    # Spanner emulator is multi-arch; run on arm to leave x64 for linux_amd64 builds.
-    runs-on: ubuntu-24.04-arm
+    # The pinned 1.5.61 emulator manifest is amd64-only.
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -152,7 +152,7 @@ jobs:
 
       - name: Offline release smoke profile
         env:
-          DUCKDB_TEST_VERSION: 2.0.0
+          DUCKDB_TEST_VERSION: 2.0.1
         run: make community_smoke
 
       - name: SQLLogicTest (make test_release)
@@ -168,7 +168,7 @@ jobs:
     name: Rust integration tests
     needs: changes
     if: ${{ needs.changes.outputs.run_emulator == 'true' }}
-    runs-on: ubuntu-24.04-arm
+    runs-on: ubuntu-24.04
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -191,7 +191,7 @@ jobs:
           df -h
 
       - name: Pre-pull Spanner emulator image
-        run: docker pull gcr.io/cloud-spanner-emulator/emulator:1.5.56@sha256:18a56fd557011e50e1733a9232e8d17ec9bdd7e51f6cf7660f14c234479f4f36
+        run: docker pull gcr.io/cloud-spanner-emulator/emulator:1.5.61@sha256:70ec012f4c286ba2e7d5f38b81d1e2ddc6aef215553cbbad9239c194068a1b55
 
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
         with:

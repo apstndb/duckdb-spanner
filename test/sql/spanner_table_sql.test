@@ -1,0 +1,74 @@
+# name: test/sql/spanner_table_sql.test
+# description: experimental native v2 typed filter pushdown and residual evaluation
+# group: [spanner]
+
+require spanner
+
+require-env SPANNER_EMULATOR_HOST
+
+statement ok
+SET allow_extensions_metadata_mismatch=true;
+
+statement ok
+SET spanner_database_path='projects/test-project/instances/test-instance/databases/test-db';
+
+statement ok
+SET spanner_endpoint='${SPANNER_EMULATOR_HOST}';
+
+statement ok
+SELECT IF(n=3, 1, error('SQL table count')) FROM (SELECT count(*) AS n FROM spanner_table_sql('ScalarTypes'));
+
+statement ok
+SELECT IF(n=0, 1, error('empty SQL table')) FROM (SELECT count(*) AS n FROM spanner_table_sql('EmptyTable'));
+
+statement ok
+SELECT IF(n=2, 1, error('pushed count')) FROM (SELECT count(*) AS n FROM spanner_table_sql('ScalarTypes') WHERE Id>1::BIGINT);
+
+statement ok
+SELECT IF(n=1, 1, error('pushed plus residual')) FROM (SELECT count(*) AS n FROM spanner_table_sql('ScalarTypes') WHERE Id>0 AND StringCol COLLATE NOCASE='HELLO');
+
+statement ok
+SELECT IF(n=0, 1, error('opt-out equivalence')) FROM (SELECT count(*) AS n FROM ((SELECT * FROM spanner_table_sql('ScalarTypes') WHERE Id>1 EXCEPT ALL SELECT * FROM spanner_table_sql('ScalarTypes', filter_pushdown:=false) WHERE Id>1) UNION ALL (SELECT * FROM spanner_table_sql('ScalarTypes', filter_pushdown:=false) WHERE Id>1 EXCEPT ALL SELECT * FROM spanner_table_sql('ScalarTypes') WHERE Id>1)) differences);
+
+query I
+SELECT count(*) FROM spanner_table_sql('ScalarTypes', rpc_attempt_timeout_ms:=10000) WHERE Id IN (1,3,7);
+----
+2
+
+query I
+SELECT count(*) FROM spanner_table_sql('ScalarTypes') WHERE Id=2 AND Id IN (2,4,NULL);
+----
+1
+
+query I
+SELECT count(*) FROM spanner_query_plan('SELECT Id FROM ScalarTypes') WHERE plan_available=(node_count IS NOT NULL) AND plan_available=(plan_json IS NOT NULL);
+----
+1
+
+statement ok
+PREPARE sql_table AS SELECT count(*) FROM spanner_table_sql('ScalarTypes') WHERE Id>$1::BIGINT;
+
+query I
+EXECUTE sql_table(100);
+----
+0
+
+query I
+EXECUTE sql_table(0);
+----
+3
+
+query I
+EXECUTE sql_table(NULL);
+----
+0
+
+statement error
+SELECT * FROM spanner_table_sql('ScalarTypes', dialect:='postgresql');
+----
+only GoogleSQL
+
+statement error
+SELECT * FROM spanner_table_sql('a.b.c');
+----
+requires a nonempty

@@ -1,6 +1,6 @@
 [package]
 name = "duckdb-spanner"
-version = "0.5.0-alpha.1"
+version = "0.5.0-alpha.2"
 edition = "2024"
 rust-version = "1.91"
 description = "DuckDB extension for querying Google Cloud Spanner databases"
@@ -21,41 +21,43 @@ loadable-extension = ["duckdb-neo/build-extension"]
 static-extension = ["duckdb-neo/build-extension-static"]
 
 [dependencies]
-duckdb-neo = { version = "=0.20000.1", default-features = false }
-# google-cloud-rust release-20260930. Keep every direct revision aligned.
+duckdb-neo = { version = "=0.20001.0", default-features = false }
+# google-cloud-rust release-20261111. Keep every direct revision aligned.
 # Disable upstream defaults to keep automatic Cloud Monitoring export off and
 # retain the ring crypto provider installed by this extension.
-google-cloud-spanner = { git = "https://github.com/googleapis/google-cloud-rust", rev = "2a03d923a0d56114e15cc7404de33992111c854b", default-features = false }
-google-cloud-auth = { git = "https://github.com/googleapis/google-cloud-rust", rev = "2a03d923a0d56114e15cc7404de33992111c854b", default-features = false }
-google-cloud-gax = { git = "https://github.com/googleapis/google-cloud-rust", rev = "2a03d923a0d56114e15cc7404de33992111c854b", default-features = false }
-google-cloud-longrunning = { git = "https://github.com/googleapis/google-cloud-rust", rev = "2a03d923a0d56114e15cc7404de33992111c854b", default-features = false }
-google-cloud-rpc = { git = "https://github.com/googleapis/google-cloud-rust", rev = "2a03d923a0d56114e15cc7404de33992111c854b", default-features = false }
-google-cloud-lro = { git = "https://github.com/googleapis/google-cloud-rust", rev = "2a03d923a0d56114e15cc7404de33992111c854b", default-features = false }
-google-cloud-spanner-admin-database-v1 = { git = "https://github.com/googleapis/google-cloud-rust", rev = "2a03d923a0d56114e15cc7404de33992111c854b", default-features = false }
-google-cloud-spanner-admin-instance-v1 = { git = "https://github.com/googleapis/google-cloud-rust", rev = "2a03d923a0d56114e15cc7404de33992111c854b", default-features = false }
-wkt = { package = "google-cloud-wkt", git = "https://github.com/googleapis/google-cloud-rust", rev = "2a03d923a0d56114e15cc7404de33992111c854b", default-features = false }
-prost-types = "0.14"
+google-cloud-spanner = { git = "https://github.com/googleapis/google-cloud-rust", rev = "e0b1dfa153e4f5b5ba2092c2c1ade412fb9b90e8", default-features = false }
+google-cloud-auth = { git = "https://github.com/googleapis/google-cloud-rust", rev = "e0b1dfa153e4f5b5ba2092c2c1ade412fb9b90e8", default-features = false }
+google-cloud-gax = { git = "https://github.com/googleapis/google-cloud-rust", rev = "e0b1dfa153e4f5b5ba2092c2c1ade412fb9b90e8", default-features = false }
+google-cloud-longrunning = { git = "https://github.com/googleapis/google-cloud-rust", rev = "e0b1dfa153e4f5b5ba2092c2c1ade412fb9b90e8", default-features = false }
+google-cloud-spanner-admin-database-v1 = { git = "https://github.com/googleapis/google-cloud-rust", rev = "e0b1dfa153e4f5b5ba2092c2c1ade412fb9b90e8", default-features = false }
+wkt = { package = "google-cloud-wkt", git = "https://github.com/googleapis/google-cloud-rust", rev = "e0b1dfa153e4f5b5ba2092c2c1ade412fb9b90e8", default-features = false }
 tokio = { version = "1", features = ["rt-multi-thread", "sync", "time"] }
 tokio-util = { version = "0.7", features = ["rt"] }
 bigdecimal = "0.4"
 time = { version = "0.3", features = ["formatting", "parsing", "macros"] }
 thiserror = "2"
 uuid = "1"
-# base64 0.23 enables its unsafe SIMD implementation by default. Keep the
-# runtime dependency on the safe 0.22 line until that tradeoff is reviewed.
-base64 = "0.22"
+# Use the scalar engine. The dependency guard also checks transitive feature unification.
+base64 = { version = "0.23", default-features = false, features = ["std"] }
 serde_json = "1"
+# reqwest 0.13.5 and hyper-util 0.1.21–0.1.22 enable base64 SIMD through their defaults.
+# Keep both compatible versions in Cargo.lock, checked by make check-google-cloud-rust.
 reqwest = { version = "0.13.4", default-features = false, features = ["json"] }
 rustls = { version = "0.23", default-features = false, features = ["ring"] }
 ring = "0.17"
 
 [dev-dependencies]
+# The integration fixtures decode DATE and TIMESTAMP into time crate types.
+google-cloud-spanner = { git = "https://github.com/googleapis/google-cloud-rust", rev = "e0b1dfa153e4f5b5ba2092c2c1ade412fb9b90e8", default-features = false, features = ["unstable-time"] }
+prost-types = "0.14"
 testcontainers = "0.28"
 tokio = { version = "1", features = ["rt-multi-thread", "sync", "time", "macros"] }
-duckdb = { version = "=1.20000.1", features = ["bundled", "json"] }
+duckdb = { version = "=1.20001.0", features = ["bundled", "json"] }
 rcgen = { version = "0.14", default-features = false, features = ["pem", "ring"] }
-spanner-grpc-mock = { git = "https://github.com/googleapis/google-cloud-rust", rev = "2a03d923a0d56114e15cc7404de33992111c854b" }
-tonic = { version = "=0.14.6", default-features = false, features = ["transport", "codegen", "tls-ring"] }
+google-cloud-lro = { git = "https://github.com/googleapis/google-cloud-rust", rev = "e0b1dfa153e4f5b5ba2092c2c1ade412fb9b90e8", default-features = false }
+google-cloud-spanner-admin-instance-v1 = { git = "https://github.com/googleapis/google-cloud-rust", rev = "e0b1dfa153e4f5b5ba2092c2c1ade412fb9b90e8", default-features = false }
+spanner-grpc-mock = { git = "https://github.com/googleapis/google-cloud-rust", rev = "e0b1dfa153e4f5b5ba2092c2c1ade412fb9b90e8" }
+tonic = { version = "=0.14.10", default-features = false, features = ["transport", "codegen", "tls-ring"] }
 tokio-stream = { version = "0.1", features = ["net"] }
 
 [[test]]

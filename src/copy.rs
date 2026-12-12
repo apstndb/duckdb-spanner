@@ -9,11 +9,15 @@ use duckdb_neo::{
     Result as NeoResult,
     column_data_collection::ColumnDataCollection,
     connection::Context,
-    copy_function::{CopyFunctionBuilder, CopyToBindInfo, CopyToFunctionCallbacks},
+    copy_function::{
+        CopyFunctionBuilder, CopyToBindInfo, CopyToFunctionCallbacks, CopyToStatistics,
+        CopyToStatisticsCallbacks,
+    },
     extension::Extension,
     value::Value as NeoValue,
 };
 use google_cloud_gax::{error::rpc::Code, retry_policy::RetryPolicyExt};
+use google_cloud_spanner::value::Value;
 use google_cloud_spanner::{
     Error as SpannerClientError,
     client::DatabaseClient,
@@ -23,7 +27,6 @@ use google_cloud_spanner::{
     types::{Type, TypeCode},
 };
 use google_cloud_spanner_admin_database_v1::model::DatabaseDialect;
-use prost_types::{ListValue, Value, value::Kind};
 use std::{
     collections::HashMap,
     sync::{Arc, Mutex},
@@ -48,6 +51,7 @@ const COPY_OPTION_NAMES: &[&str] = &[
     "dialect",
     "mode",
     "mutation_batch_size",
+    "write_timeout_ms",
     "columns",
 ];
 
@@ -90,6 +94,7 @@ struct CopyBindData {
     dialect: DatabaseDialect,
     mode: MutationMode,
     batch_size: usize,
+    write_timeout: Option<Duration>,
     target_columns: Option<Vec<String>>,
     columns: Vec<LogicalTypeHandle>,
 }
@@ -166,6 +171,7 @@ impl CopyToFunctionCallbacks for Copy {
                 dialect,
                 mode,
                 batch_size,
+                write_timeout: parse_write_timeout(opts.get("write_timeout_ms"))?,
                 target_columns: opts.get("columns").cloned(),
                 columns,
             })
@@ -238,6 +244,7 @@ impl CopyToFunctionCallbacks for Copy {
                 column_names: targets.iter().map(|t| t.name.clone()).collect(),
                 mode: bind.mode,
                 batch_size: bind.batch_size,
+                deadline: bind.write_timeout.map(|d| std::time::Instant::now() + d),
                 columns,
                 buffer: Vec::new(),
                 rows_written: 0,
@@ -330,8 +337,28 @@ impl CopyToFunctionCallbacks for Copy {
         })
     }
 }
+impl CopyToStatisticsCallbacks for Copy {
+    fn statistics(
+        &self,
+        _: &Context,
+        _: &CopyBindData,
+        state: &Mutex<CopyGlobalState>,
+    ) -> NeoResult<CopyToStatistics> {
+        // DuckDB calls this after successful finalize. flush_buffer advances the
+        // counter only after the commit has been confirmed.
+        guard("statistics", || {
+            let state = state.lock().unwrap_or_else(|e| e.into_inner());
+            Ok(CopyToStatistics {
+                row_count: Some(usize::try_from(state.rows_written).map_err(|e| e.to_string())?),
+                file_size: None,
+            })
+        })
+    }
+}
 pub(crate) fn register(ext: &Extension) -> NeoResult<()> {
-    CopyFunctionBuilder::new("spanner", Copy).register(ext)
+    CopyFunctionBuilder::new("spanner", Copy)
+        .with_statistics()
+        .register(ext)
 }
 fn validate_source(ty: &LogicalTypeHandle) -> Result<(), String> {
     use LogicalTypeId::*;
@@ -364,7 +391,7 @@ fn validate_target(source: &LogicalTypeHandle, target: &Type) -> Result<(), Stri
         let element = target
             .array_element_type()
             .ok_or("Spanner ARRAY target missing element metadata")?;
-        validate_target(&source.child(0), &element)?;
+        validate_target(&source.child(0), element)?;
     }
     if source.id() == Struct && target.code() != TypeCode::Json {
         return Err("DuckDB STRUCT source column requires a Spanner JSON target".into());
@@ -373,9 +400,7 @@ fn validate_target(source: &LogicalTypeHandle, target: &Type) -> Result<(), Stri
 }
 fn to_wire(value: &NeoValue, ty: &LogicalTypeHandle, target: &Type) -> Result<Value, String> {
     if value.is_null().map_err(|e| e.to_string())? {
-        return Ok(Value {
-            kind: Some(Kind::NullValue(0)),
-        });
+        return Ok(Value::null());
     }
     use LogicalTypeId::*;
     if matches!(ty.id(), List | Array) {
@@ -391,43 +416,39 @@ fn to_wire(value: &NeoValue, ty: &LogicalTypeHandle, target: &Type) -> Result<Va
                 to_wire(
                     &value.get_child(i).map_err(|e| e.to_string())?,
                     &ty.child(0),
-                    &target,
+                    target,
                 )
             })
-            .collect::<Result<_, _>>()?;
-        return Ok(Value {
-            kind: Some(Kind::ListValue(ListValue { values })),
-        });
+            .collect::<Result<Vec<_>, _>>()?;
+        return Ok(Value::from(values));
     }
     if ty.id() == Struct {
         let json = crate::scalars::structural_json(value, ty).map_err(|e| e.to_string())?;
-        return Ok(Value {
-            kind: Some(Kind::StringValue(
-                serde_json::to_string(&json).map_err(|e| e.to_string())?,
-            )),
-        });
+        return Ok(Value::from(
+            serde_json::to_string(&json).map_err(|e| e.to_string())?,
+        ));
     }
     let json = crate::scalars::copy_scalar_json(value, ty).map_err(|e| e.to_string())?;
-    let kind = match json {
-        serde_json::Value::Null => Kind::NullValue(0),
-        serde_json::Value::Bool(v) => Kind::BoolValue(v),
+    let wire = match json {
+        serde_json::Value::Null => Value::null(),
+        serde_json::Value::Bool(v) => Value::from(v),
         serde_json::Value::Number(v) if matches!(ty.id(), Float | Double) => {
-            Kind::NumberValue(v.as_f64().ok_or("invalid float")?)
+            Value::from(v.as_f64().ok_or("invalid float")?)
         }
-        serde_json::Value::Number(v) => Kind::StringValue(v.to_string()),
+        serde_json::Value::Number(v) => Value::from(v.to_string()),
         serde_json::Value::String(v)
             if ty.id() == Decimal
                 && matches!(target.code(), TypeCode::Float32 | TypeCode::Float64) =>
         {
-            Kind::NumberValue(
-                v.parse()
+            Value::from(
+                v.parse::<f64>()
                     .map_err(|e| format!("DECIMAL to FLOAT64 conversion failed: {e}"))?,
             )
         }
-        serde_json::Value::String(v) => Kind::StringValue(v),
+        serde_json::Value::String(v) => Value::from(v),
         _ => return Err("unexpected composite scalar wire value".into()),
     };
-    Ok(Value { kind: Some(kind) })
+    Ok(wire)
 }
 struct CopyGlobalState {
     client: Arc<DatabaseClient>,
@@ -437,6 +458,7 @@ struct CopyGlobalState {
     mode: MutationMode,
     batch_size: usize,
     columns: Vec<ColumnMeta>,
+    deadline: Option<std::time::Instant>,
     buffer: Vec<Mutation>,
     rows_written: u64,
     failure: Option<String>,
@@ -602,6 +624,20 @@ fn validate_copy_option_names(
     ))
 }
 
+fn parse_write_timeout(values: Option<&Vec<String>>) -> Result<Option<Duration>, String> {
+    let Some(values) = values else {
+        return Ok(None);
+    };
+    let [value] = values.as_slice() else {
+        return Err("write_timeout_ms requires one integer".into());
+    };
+    match value.parse::<u64>() {
+        Ok(0) => Ok(None),
+        Ok(ms @ 1..=31_536_000_000) => Ok(Some(Duration::from_millis(ms))),
+        _ => Err("write_timeout_ms must be between 0 and 31536000000".into()),
+    }
+}
+
 fn parse_batch_size(value: Option<&str>) -> Result<usize, String> {
     let batch_size = match value {
         Some(value) => value
@@ -721,11 +757,15 @@ fn flush_buffer(state: &mut CopyGlobalState) -> Result<(), String> {
         batch_rows: count,
     };
 
-    runtime::run(write_mutations(
-        Arc::clone(&state.client),
-        mutations,
-        state.emulator_retry_route,
+    runtime::run(with_write_deadline(
+        state.deadline,
         context,
+        write_mutations(
+            Arc::clone(&state.client),
+            mutations,
+            state.emulator_retry_route,
+            context,
+        ),
     ))
     .map_err(|e| {
         let mut message =
@@ -736,6 +776,29 @@ fn flush_buffer(state: &mut CopyGlobalState) -> Result<(), String> {
 
     state.rows_written += count as u64;
     Ok(())
+}
+
+// An expired window must not issue another commit. Dropping an in-flight
+// request cannot prove whether the server applied it. Never replay it here.
+async fn with_write_deadline(
+    deadline: Option<std::time::Instant>,
+    context: CopyBatchContext,
+    write: impl std::future::Future<Output = Result<(), String>>,
+) -> Result<(), String> {
+    let Some(deadline) = deadline else {
+        return write.await;
+    };
+    let mut message = if deadline <= std::time::Instant::now() {
+        "write_timeout_ms expired before sending the next batch".to_owned()
+    } else {
+        match tokio::time::timeout_at(deadline.into(), write).await {
+            Ok(result) => return result,
+            Err(_) => "write_timeout_ms expired; the final batch's write outcome may be unknown"
+                .to_owned(),
+        }
+    };
+    context.append_to(&mut message);
+    Err(message)
 }
 
 async fn write_mutations(
@@ -847,7 +910,7 @@ fn build_mutation(
         MutationMode::Replace => Mutation::new_replace_builder(table),
     };
 
-    for (column, value) in columns.iter().zip(values.iter()) {
+    for (column, value) in columns.iter().zip(values) {
         builder = builder.set(column.as_str()).to(value);
     }
     builder.build()
@@ -1203,7 +1266,7 @@ mod tests {
             err,
             "Unknown COPY FORMAT spanner option(s): a_typo, z_typo. Recognized options: \
              database_path, project, instance, database, endpoint, endpoint_mode, dialect, mode, \
-             mutation_batch_size, columns"
+             mutation_batch_size, write_timeout_ms, columns"
         );
     }
 
@@ -1235,6 +1298,42 @@ mod tests {
         let value = (MAX_BATCH_SIZE + 1).to_string();
         let error = parse_batch_size(Some(&value)).unwrap_err();
         assert!(error.contains("must not exceed 80000 rows"), "{error}");
+    }
+
+    #[test]
+    fn write_deadline_validates_and_cancels_without_retry() {
+        assert_eq!(parse_write_timeout(None).unwrap(), None);
+        assert_eq!(parse_write_timeout(Some(&vec!["0".into()])).unwrap(), None);
+        for bad in ["-1", "31536000001", "1.5", ""] {
+            assert!(parse_write_timeout(Some(&vec![bad.into()])).is_err());
+        }
+        let context = CopyBatchContext {
+            confirmed_rows: 7,
+            batch_rows: 3,
+        };
+        tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap()
+            .block_on(async {
+                let err = with_write_deadline(Some(std::time::Instant::now()), context, async {
+                    panic!("expired batch issued")
+                })
+                .await
+                .unwrap_err();
+                assert!(err.contains("before sending") && err.contains("batch_row_range=8..=10"));
+                let err = with_write_deadline(
+                    Some(std::time::Instant::now() + Duration::from_millis(20)),
+                    context,
+                    std::future::pending(),
+                )
+                .await
+                .unwrap_err();
+                assert!(err.contains("unknown") && err.contains("confirmed_rows_before_batch=7"));
+                with_write_deadline(None, context, async { Ok(()) })
+                    .await
+                    .unwrap();
+            });
     }
 
     #[test]

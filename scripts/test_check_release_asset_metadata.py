@@ -207,7 +207,7 @@ class FooterTests(unittest.TestCase):
                     {
                         "abi": "C_STRUCT_UNSTABLE",
                         "extension_version": "0.4.1",
-                        "duckdb_version": "v2.0.0",
+                        "duckdb_version": "v2.0.1",
                         "platform": platform,
                         "header_marker": "4",
                     },

@@ -72,3 +72,16 @@ SELECT IF(strpos(NumCol::VARCHAR, '123.456789') > 0, 1, error('expected scan num
 
 statement ok
 SELECT IF(strpos(JsonCol::VARCHAR, 'key') > 0, 1, error('expected scan JSON key')) FROM spanner_scan('NumericTypes') WHERE Id = 1;
+
+# Explicit selectors across the native and VARIANT entry points
+statement ok
+SELECT IF(list(Id ORDER BY Id) = [1,2], 1, error('key union mismatch'))
+FROM spanner_scan('ScalarTypes', keys := [1], key_ranges := [{'start':1,'end':3}]);
+
+statement ok
+SELECT IF(count(*) = 0, 1, error('empty fixed selector broadened to full scan'))
+FROM spanner_scan('ScalarTypes', keys := []::BIGINT[]);
+
+statement ok
+SELECT IF(list(Id::BIGINT ORDER BY Id::BIGINT) = [2,3], 1, error('variant range mismatch'))
+FROM spanner_scan_variant('ScalarTypes', key_ranges := [{'start':1,'end':3,'start_closed':false,'end_closed':true}], rpc_attempt_timeout_ms := 5000);

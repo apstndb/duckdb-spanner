@@ -4,8 +4,9 @@ use std::time::{Duration, Instant};
 use google_cloud_auth::credentials::anonymous::Builder as Anonymous;
 use google_cloud_gax::options::RequestOptions;
 use google_cloud_gax::retry_policy::RetryPolicyExt;
-use google_cloud_spanner::builder::{InstanceType, SpannerBuilderExt};
+use google_cloud_spanner::builder::SpannerBuilderExt;
 use google_cloud_spanner::client::{DatabaseClient, Spanner};
+use google_cloud_spanner::omni::InstanceType;
 use google_cloud_spanner::retry_policy::SpannerRetryPolicy;
 use tokio::sync::OnceCell;
 
