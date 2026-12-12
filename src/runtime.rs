@@ -586,8 +586,17 @@ where
             ))),
         };
 
-        if let Err(error) = result {
-            join_set.shutdown().await;
+        if let Err(mut error) = result {
+            // A completed schema error forbids serial fallback even if an RPC
+            // error was joined first. shutdown() would discard those results.
+            join_set.abort_all();
+            while let Some(joined) = join_set.join_next().await {
+                if let Ok(Err(conversion @ SpannerError::Conversion(_))) = joined
+                    && !matches!(error, SpannerError::Conversion(_))
+                {
+                    error = conversion;
+                }
+            }
             return Err(error);
         }
 
@@ -1035,6 +1044,47 @@ mod tests {
 
         assert_eq!(completed.load(Ordering::SeqCst), 20);
         assert!(max_observed.load(Ordering::SeqCst) <= 2);
+    }
+
+    #[tokio::test]
+    async fn completed_partition_conversion_error_prevents_retry_in_either_order() {
+        for conversion_first in [false, true] {
+            let (done, mut completions) = tokio::sync::mpsc::unbounded_channel();
+            let next = Arc::new(tokio::sync::Notify::new());
+            let runner =
+                run_bounded_partitions([0, 1], 2, CancellationToken::new(), move |id, _| {
+                    let next = next.clone();
+                    let done = done.clone();
+                    async move {
+                        if id == 1 {
+                            next.notified().await;
+                        }
+                        let error = if (id == 0) == conversion_first {
+                            SpannerError::Conversion("schema drift".into())
+                        } else {
+                            SpannerError::Other("retryable transport failure".into())
+                        };
+                        done.send(id).unwrap();
+                        next.notify_one();
+                        Err(error)
+                    }
+                });
+            tokio::pin!(runner);
+            // Poll the parent only to launch both workers. On this current-thread
+            // runtime each worker returns in the same poll as its notification.
+            std::future::poll_fn(|cx| {
+                assert!(runner.as_mut().poll(cx).is_pending());
+                Poll::Ready(())
+            })
+            .await;
+            assert_eq!(completions.recv().await, Some(0));
+            assert_eq!(completions.recv().await, Some(1));
+            let result = runner.await;
+            assert!(
+                matches!(result, Err(SpannerError::Conversion(_))),
+                "{result:?}"
+            );
+        }
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
