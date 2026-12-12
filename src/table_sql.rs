@@ -28,11 +28,37 @@ use crate::{
 const MAX_FILTER_COLUMNS: usize = 64;
 // At most 768 parameters, even when every column receives an IN list.
 const MAX_VALUES: usize = 12;
+// Keep the original comparison instead of converting a strict bound with
+// +/- 1. Both INT64 extrema are valid parameter values.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Edge {
+    value: i64,
+    inclusive: bool,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 enum Predicate {
-    Greater(i64),
+    Range {
+        lower: Option<Edge>,
+        upper: Option<Edge>,
+    },
     OneOf(Vec<i64>),
 }
+impl Predicate {
+    fn lower(value: i64, inclusive: bool) -> Self {
+        Self::Range {
+            lower: Some(Edge { value, inclusive }),
+            upper: None,
+        }
+    }
+    fn upper(value: i64, inclusive: bool) -> Self {
+        Self::Range {
+            lower: None,
+            upper: Some(Edge { value, inclusive }),
+        }
+    }
+}
+
 type Filters = BTreeMap<usize, Predicate>;
 
 pub struct TableSqlBindData {
@@ -92,8 +118,24 @@ fn insert_filter(filters: &mut Filters, column: usize, new: Predicate) -> bool {
     // Never overwrite a previously accepted constraint with a weaker one.
     // Additional predicates that cannot be merged safely remain in DuckDB.
     if let Some(old) = filters.get_mut(&column) {
-        if let (Predicate::Greater(a), Predicate::Greater(b)) = (&mut *old, &new) {
-            *a = (*a).max(*b);
+        if let (
+            Predicate::Range { lower, upper },
+            Predicate::Range {
+                lower: lo,
+                upper: hi,
+            },
+        ) = (&mut *old, &new)
+        {
+            // For tied values the open endpoint is always stricter. A
+            // contradictory range remains two predicates joined with AND.
+            *lower = [*lower, *lo]
+                .into_iter()
+                .flatten()
+                .max_by_key(|edge| (edge.value, !edge.inclusive));
+            *upper = [*upper, *hi]
+                .into_iter()
+                .flatten()
+                .min_by_key(|edge| (edge.value, edge.inclusive));
             return true;
         }
         return *old == new;
@@ -142,7 +184,22 @@ fn build_statement(
             placeholder
         };
         match predicate {
-            Predicate::Greater(n) => sql.push_str(&format!(" > {}", param(*n))),
+            Predicate::Range { lower, upper } => {
+                if let Some(edge) = lower {
+                    let op = if edge.inclusive { ">=" } else { ">" };
+                    sql.push_str(&format!(" {op} {}", param(edge.value)));
+                    if upper.is_some() {
+                        sql.push_str(" AND ");
+                        sql.push_str(&quote_identifier(&col.name));
+                    }
+                }
+                if let Some(edge) = upper {
+                    let op = if edge.inclusive { "<=" } else { "<" };
+                    sql.push_str(&format!(" {op} {}", param(edge.value)));
+                } else if lower.is_none() {
+                    return Err("empty range filter".into());
+                }
+            }
             Predicate::OneOf(values) if values.len() == 1 => {
                 sql.push_str(&format!(" = {}", param(values[0])))
             }
@@ -267,8 +324,13 @@ impl VTab for SpannerTableSqlVTab {
             let kind = f.expression_type()?;
             let count = f.child_count()?;
             match kind {
-                ExpressionType::CompareGreaterThan | ExpressionType::CompareEqual if count == 2 => {
-                }
+                ExpressionType::CompareBetween if count == 3 => {}
+                ExpressionType::CompareGreaterThan
+                | ExpressionType::CompareGreaterThanOrEqualTo
+                | ExpressionType::CompareLessThan
+                | ExpressionType::CompareLessThanOrEqualTo
+                | ExpressionType::CompareEqual
+                    if count == 2 => {}
                 ExpressionType::CompareIn if (2..=MAX_VALUES + 1).contains(&count) => {}
                 _ => continue,
             }
@@ -303,12 +365,35 @@ impl VTab for SpannerTableSqlVTab {
                 };
                 values.push(n);
             }
-            let predicate = if kind == ExpressionType::CompareGreaterThan {
-                Predicate::Greater(values[0])
-            } else {
-                values.sort_unstable();
-                values.dedup();
-                Predicate::OneOf(values)
+            let predicate = match kind {
+                ExpressionType::CompareBetween => {
+                    // DuckDB also folds open and half-open ranges into BETWEEN.
+                    // The v2 API exposes both constants but not the inclusivity
+                    // flags. Send a superset and KEEP the exact DuckDB filter.
+                    // Never call accept_pushdown for this expression.
+                    let range = Predicate::Range {
+                        lower: Some(Edge {
+                            value: values[0],
+                            inclusive: true,
+                        }),
+                        upper: Some(Edge {
+                            value: values[1],
+                            inclusive: true,
+                        }),
+                    };
+                    insert_filter(&mut filters, column, range);
+                    continue;
+                }
+                ExpressionType::CompareGreaterThan => Predicate::lower(values[0], false),
+                ExpressionType::CompareGreaterThanOrEqualTo => Predicate::lower(values[0], true),
+                ExpressionType::CompareLessThan => Predicate::upper(values[0], false),
+                ExpressionType::CompareLessThanOrEqualTo => Predicate::upper(values[0], true),
+                ExpressionType::CompareEqual | ExpressionType::CompareIn => {
+                    values.sort_unstable();
+                    values.dedup();
+                    Predicate::OneOf(values)
+                }
+                _ => continue,
             };
             if insert_filter(&mut filters, column, predicate) {
                 data.accept_pushdown(i)?;
@@ -418,7 +503,10 @@ impl VTab for SpannerTableSqlVTab {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use Predicate::{Greater, OneOf};
+    use Predicate::OneOf;
+    fn greater(n: i64) -> Predicate {
+        Predicate::lower(n, false)
+    }
     fn columns() -> Vec<ColumnInfo> {
         [
             ("Id", google_cloud_spanner::types::int64()),
@@ -457,7 +545,7 @@ mod tests {
     fn membership_is_bounded_and_does_not_replace_an_accepted_constraint() {
         let mut filters = Filters::new();
         assert!(insert_filter(&mut filters, 1, OneOf(vec![-1, 3])));
-        assert!(!insert_filter(&mut filters, 1, Greater(1)));
+        assert!(!insert_filter(&mut filters, 1, greater(1)));
         assert!(!insert_filter(&mut filters, 1, OneOf(vec![3])));
         assert!(insert_filter(&mut filters, 0, OneOf(vec![42])));
         let stmt = build_statement("T", &columns(), &filters, None, None, None).unwrap();
@@ -472,19 +560,66 @@ mod tests {
         }
     }
     #[test]
+    fn intersect_ranges_without_replacing_accepted_edges() {
+        let mut predicates = [
+            Predicate::lower(i64::MIN, true),
+            Predicate::lower(-1, false),
+            Predicate::lower(-1, true),
+            Predicate::upper(4, true),
+            Predicate::upper(4, false),
+            Predicate::upper(i64::MAX, false),
+        ];
+        for _ in 0..predicates.len() {
+            let mut filters = Filters::new();
+            for p in &predicates {
+                assert!(insert_filter(&mut filters, 0, p.clone()));
+            }
+            assert_eq!(
+                filters[&0],
+                Predicate::Range {
+                    lower: Some(Edge {
+                        value: -1,
+                        inclusive: false
+                    }),
+                    upper: Some(Edge {
+                        value: 4,
+                        inclusive: false
+                    }),
+                }
+            );
+            assert!(!insert_filter(&mut filters, 0, OneOf(vec![0, 5])));
+            assert!(insert_filter(
+                &mut filters,
+                0,
+                Predicate::lower(i64::MAX, false)
+            ));
+            assert!(insert_filter(
+                &mut filters,
+                0,
+                Predicate::upper(i64::MIN, true)
+            ));
+            let stmt = build_statement("T", &columns(), &filters, None, None, None).unwrap();
+            assert!(stmt.sql().ends_with(
+                "WHERE `Id` > @__duckdb_spanner_filter_0 AND `Id` <= @__duckdb_spanner_filter_1"
+            ));
+            predicates.rotate_left(1);
+        }
+    }
+
+    #[test]
     fn thresholds_are_idempotent_and_bounded_without_dropping_constraints() {
         let mut filters = Filters::new();
         for n in [0, -3, 7, 7, i64::MIN, 3, i64::MAX] {
-            assert!(insert_filter(&mut filters, 0, Greater(n)));
+            assert!(insert_filter(&mut filters, 0, greater(n)));
         }
-        assert_eq!(filters[&0], Greater(i64::MAX));
+        assert_eq!(filters[&0], greater(i64::MAX));
         for i in 1..MAX_FILTER_COLUMNS {
-            assert!(insert_filter(&mut filters, i, Greater(0)));
+            assert!(insert_filter(&mut filters, i, greater(0)));
         }
-        assert!(!insert_filter(&mut filters, MAX_FILTER_COLUMNS, Greater(1)));
-        assert!(insert_filter(&mut filters, 1, Greater(99)));
+        assert!(!insert_filter(&mut filters, MAX_FILTER_COLUMNS, greater(1)));
+        assert!(insert_filter(&mut filters, 1, greater(99)));
         assert_eq!(filters.len(), MAX_FILTER_COLUMNS);
-        assert_eq!(filters[&1], Greater(99));
+        assert_eq!(filters[&1], greater(99));
     }
     #[test]
     fn remote_sql_uses_explicit_columns_and_parameters_at_both_int64_boundaries() {
@@ -493,7 +628,7 @@ mod tests {
             let stmt = build_statement(
                 "schema.select",
                 &cols,
-                &Filters::from([(0, Greater(n)), (1, Greater(n))]),
+                &Filters::from([(0, greater(n)), (1, greater(n))]),
                 Some(Priority::Low),
                 Some("tag"),
                 None,
@@ -516,7 +651,7 @@ mod tests {
             build_statement(
                 "T",
                 &cols,
-                &Filters::from([(3, Greater(0))]),
+                &Filters::from([(3, greater(0))]),
                 None,
                 None,
                 None
@@ -527,7 +662,7 @@ mod tests {
             build_statement(
                 "T",
                 &cols,
-                &Filters::from([(2, Greater(0))]),
+                &Filters::from([(2, greater(0))]),
                 None,
                 None,
                 None
