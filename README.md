@@ -803,7 +803,13 @@ budget after setup. This includes time between batches. The extension checks
 the deadline before sending each batch and stops waiting for an in-flight
 commit when it expires. It cannot roll back confirmed batches or determine
 whether an in-flight commit succeeded. Check the destination before retrying.
-This option does not forward a DuckDB interrupt to the Spanner RPC.
+
+**An interrupt can arrive after writes have started.** A mutex serializes
+flushes for a single COPY even with multiple DuckDB workers. A flush can
+contain several Spanner batches. DuckDB 2.0.1 does not expose the interrupt
+flag to the flush callback, so even later batches in that flush can commit
+before DuckDB reports `Interrupted`. The write deadline is independent of
+the interrupt. Check the target rows before replaying an interrupted COPY.
 
 Add `RETURN_STATS` to the COPY options to return DuckDB's statistics row.
 Its `count` is the number of input mutations in confirmed commits, including

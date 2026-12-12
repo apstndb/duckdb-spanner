@@ -288,6 +288,64 @@ impl Fixture {
 }
 
 #[test]
+fn copy_interrupt_cannot_preempt_the_active_flush() {
+    // Fire the real connection interrupt from the server before replying to
+    // Begin or Commit. There are no sleeps or dependency on scheduler timing.
+    for (before_commit, at) in [(true, 1), (false, 1), (false, 2)] {
+        let mut mock = MockSpanner::new();
+        let conn = super::open_extension_connection();
+        let trigger = conn.interrupt_handle();
+        let mut begins = 0;
+        mock.expect_begin_transaction().returning(move |_| {
+            begins += 1;
+            if before_commit && begins == at {
+                trigger.interrupt();
+            }
+            Ok(Response::new(proto::Transaction {
+                id: vec![begins],
+                ..Default::default()
+            }))
+        });
+        let commits = Arc::new(Mutex::new(Vec::new()));
+        let observed = commits.clone();
+        let trigger = conn.interrupt_handle();
+        mock.expect_commit().returning(move |req| {
+            let req = req.into_inner();
+            assert_eq!(req.mutations.len(), 1);
+            let mut ids = observed.lock().unwrap();
+            ids.push(req.transaction);
+            if !before_commit && ids.len() == at as usize {
+                trigger.interrupt();
+            }
+            Ok(Response::new(proto::CommitResponse {
+                commit_timestamp: Some(prost_types::Timestamp {
+                    seconds: 200,
+                    nanos: 0,
+                }),
+                ..Default::default()
+            }))
+        });
+        let fixture = Fixture::with_mock(mock);
+        let sql = format!(
+            "COPY (SELECT i AS Id, i AS Val, 'row' AS TextVal FROM range(4) r(i))
+             TO 'Probe' (FORMAT spanner, mutation_batch_size 1, write_timeout_ms 12000,
+             database_path 'projects/test/instances/test/databases/test', endpoint '{}')",
+            fixture.endpoint
+        );
+        let error = conn.execute_batch(&sql).unwrap_err().to_string();
+        assert!(error.to_lowercase().contains("interrupt"), "{error}");
+        // On 2.0.1 all four rows are in one native flush. Its Context has
+        // no interrupt getter. Keep this characterization test until the
+        // callback can observe cancellation, then tighten the documented bound.
+        let expected: Vec<_> = (1..=4)
+            .map(|i| Some(proto::commit_request::Transaction::TransactionId(vec![i])))
+            .collect();
+        assert_eq!(*commits.lock().unwrap(), expected);
+        assert_eq!(count(&conn, "SELECT 42::BIGINT"), 42);
+    }
+}
+
+#[test]
 fn copy_deadline_stops_after_an_unconfirmed_commit() {
     let mut mock = MockSpanner::new();
     mock.expect_begin_transaction().returning(|_| {
