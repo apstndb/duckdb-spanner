@@ -1,6 +1,6 @@
 //! Native v2 COPY: bounded Spanner mutation windows committed only from flush.
 use crate::{
-    client, config,
+    bind_utils, client, config,
     connection::{ConnectionProfile, EndpointMode},
     duck::{LogicalTypeHandle, LogicalTypeId},
     runtime, schema,
@@ -21,6 +21,7 @@ use google_cloud_spanner::value::Value;
 use google_cloud_spanner::{
     Error as SpannerClientError,
     client::DatabaseClient,
+    model::request_options::Priority,
     mutation::Mutation,
     retry_policy::SpannerRetryPolicy,
     transaction::{BasicTransactionRetryPolicy, WriteOnlyTransaction},
@@ -52,6 +53,9 @@ const COPY_OPTION_NAMES: &[&str] = &[
     "mode",
     "mutation_batch_size",
     "write_timeout_ms",
+    "transaction_tag",
+    "commit_priority",
+    "commit_stats",
     "columns",
 ];
 
@@ -89,7 +93,40 @@ struct ColumnMeta {
     ty: LogicalTypeHandle,
     target: Type,
 }
+
+#[derive(Default, Clone)]
+struct WriteOptions {
+    transaction_tag: Option<String>,
+    commit_priority: Option<Priority>,
+    commit_stats: bool,
+}
+
+impl WriteOptions {
+    fn parse(opts: &HashMap<String, Vec<String>>) -> Result<Self, String> {
+        let transaction_tag = bind_utils::validate_tag(
+            "transaction_tag",
+            option_value(opts, "transaction_tag").map(str::to_owned),
+        )?;
+        let commit_priority = option_value(opts, "commit_priority")
+            .map(bind_utils::parse_priority)
+            .transpose()
+            .map_err(|_| "commit_priority must be 'low', 'medium', or 'high'")?;
+        let commit_stats = match option_value(opts, "commit_stats") {
+            None => false,
+            Some(v) if v.eq_ignore_ascii_case("true") => true,
+            Some(v) if v.eq_ignore_ascii_case("false") => false,
+            _ => return Err("commit_stats must be true or false".into()),
+        };
+        Ok(Self {
+            transaction_tag,
+            commit_priority,
+            commit_stats,
+        })
+    }
+}
+
 struct CopyBindData {
+    write_options: WriteOptions,
     profile: ConnectionProfile,
     dialect: DatabaseDialect,
     mode: MutationMode,
@@ -104,6 +141,39 @@ fn guard<T>(phase: &str, f: impl FnOnce() -> Result<T, String>) -> NeoResult<T> 
         .unwrap_or_else(|_| Err(format!("COPY {phase} callback panicked")))
         .map_err(|message| duckdb_neo::Error::invalid_input(message.replace('\0', "\\0")))
 }
+
+fn copy_option_values(key: &str, value: &NeoValue) -> NeoResult<Vec<String>> {
+    use duckdb_neo::logical_type::LogicalTypeID as Id;
+    if value.is_null()? {
+        return Ok(Vec::new());
+    }
+    let id = value.logical_type()?.id()?;
+    // Use the original string for tags and priorities. A debug rendering
+    // could turn an unrelated type into a different, valid tag.
+    match (key, id) {
+        ("transaction_tag" | "commit_priority" | "commit_stats", Id::Varchar) => {
+            Ok(value.get::<String>()?.into_iter().collect())
+        }
+        ("commit_stats", Id::Boolean) => Ok(value
+            .get::<bool>()?
+            .map(|b| b.to_string())
+            .into_iter()
+            .collect()),
+        ("transaction_tag" | "commit_priority", _) => Err(duckdb_neo::Error::invalid_input(
+            format!("{key} requires a single string"),
+        )),
+        ("commit_stats", _) => Err(duckdb_neo::Error::invalid_input(
+            "commit_stats requires a single boolean",
+        )),
+        (_, Id::List | Id::Tuple) => value
+            .children()?
+            .into_iter()
+            .map(|v| v.dbg_string())
+            .collect(),
+        _ => Ok(vec![value.dbg_string()?]),
+    }
+}
+
 impl CopyToFunctionCallbacks for Copy {
     type BindData = CopyBindData;
     type InitData = Mutex<CopyGlobalState>;
@@ -112,29 +182,14 @@ impl CopyToFunctionCallbacks for Copy {
         guard("bind", || {
             let mut opts = HashMap::new();
             for (key, value) in info.options().map_err(|e| e.to_string())? {
-                let id = value
-                    .logical_type()
-                    .and_then(|t| t.id())
-                    .map_err(|e| e.to_string())?;
-                let mut values = Vec::new();
-                if !value.is_null().map_err(|e| e.to_string())? {
-                    if matches!(
-                        id,
-                        duckdb_neo::logical_type::LogicalTypeID::List
-                            | duckdb_neo::logical_type::LogicalTypeID::Tuple
-                    ) {
-                        for child in value.children().map_err(|e| e.to_string())? {
-                            values.push(child.dbg_string().map_err(|e| e.to_string())?);
-                        }
-                    } else {
-                        values.push(value.dbg_string().map_err(|e| e.to_string())?);
-                    }
-                }
-                if opts.insert(key.to_ascii_lowercase(), values).is_some() {
+                let key = key.to_ascii_lowercase();
+                let values = copy_option_values(&key, &value).map_err(|e| e.to_string())?;
+                if opts.insert(key.clone(), values).is_some() {
                     return Err(format!("duplicate COPY option {key}"));
                 }
             }
             validate_copy_option_names(&opts)?;
+            let write_options = WriteOptions::parse(&opts)?;
             let settings = config::Settings::read(ctx).map_err(|e| e.to_string())?;
             let cfg = |name: &str| settings.string(name);
             let path = resolve_copy_database_path(&opts, cfg)?;
@@ -168,6 +223,7 @@ impl CopyToFunctionCallbacks for Copy {
                 columns.push(ty);
             }
             Ok(CopyBindData {
+                write_options,
                 profile,
                 dialect,
                 mode,
@@ -241,6 +297,8 @@ impl CopyToFunctionCallbacks for Copy {
             Ok(Mutex::new(CopyGlobalState {
                 client,
                 emulator_retry_route: route,
+                write_options: bind.write_options.clone(),
+                totals: CommitTotals::default(),
                 table_name: path.into(),
                 column_names: targets.iter().map(|t| t.name.clone()).collect(),
                 mode: bind.mode,
@@ -331,8 +389,10 @@ impl CopyToFunctionCallbacks for Copy {
                 return Err("COPY finalize found unflushed mutations; refusing to commit".into());
             }
             eprintln!(
-                "[duckdb-spanner] COPY TO '{}': {} rows written",
-                state.table_name, state.rows_written
+                "[duckdb-spanner] COPY TO '{}': {} rows written{}",
+                state.table_name,
+                state.rows_written,
+                state.stats_suffix()
             );
             Ok(())
         })
@@ -451,7 +511,45 @@ fn to_wire(value: &NeoValue, ty: &LogicalTypeHandle, target: &Type) -> Result<Va
     };
     Ok(wire)
 }
+// DuckDB 2.0.1 exposes only rows and bytes in CopyToStatistics. A
+// server mutation count is neither. Report it separately, for confirmed
+// transactions only, and never invent a total from incomplete responses.
+struct CommitTotals {
+    batches: u64,
+    mutations: Option<u64>,
+}
+
+impl Default for CommitTotals {
+    fn default() -> Self {
+        Self {
+            batches: 0,
+            mutations: Some(0),
+        }
+    }
+}
+
+impl CommitTotals {
+    fn confirm(&mut self, count: Option<i64>) {
+        self.batches += 1;
+        self.mutations = self
+            .mutations
+            .and_then(|total| total.checked_add(u64::try_from(count?).ok()?));
+    }
+
+    fn summary(&self) -> String {
+        let count = self
+            .mutations
+            .map_or_else(|| "unavailable".into(), |n| n.to_string());
+        format!(
+            "; confirmed_batches={}; mutation_count={count}",
+            self.batches
+        )
+    }
+}
+
 struct CopyGlobalState {
+    write_options: WriteOptions,
+    totals: CommitTotals,
     client: Arc<DatabaseClient>,
     emulator_retry_route: EmulatorRetryRoute,
     table_name: String,
@@ -490,6 +588,16 @@ fn copy_failure_message(phase: &str, cause: &str, rows_written: u64) -> String {
     )
 }
 
+impl CopyGlobalState {
+    fn stats_suffix(&self) -> String {
+        if self.write_options.commit_stats {
+            self.totals.summary()
+        } else {
+            String::new()
+        }
+    }
+}
+
 fn record_copy_failure(state: &mut CopyGlobalState, phase: &str, cause: &str) -> String {
     if let Some(failure) = &state.failure {
         return failure.clone();
@@ -497,7 +605,7 @@ fn record_copy_failure(state: &mut CopyGlobalState, phase: &str, cause: &str) ->
 
     // A failed COPY must not let finalize commit rows that were only buffered.
     state.buffer.clear();
-    let failure = copy_failure_message(phase, cause, state.rows_written);
+    let failure = copy_failure_message(phase, cause, state.rows_written) + &state.stats_suffix();
     state.failure = Some(failure.clone());
     failure
 }
@@ -758,13 +866,14 @@ fn flush_buffer(state: &mut CopyGlobalState) -> Result<(), String> {
         batch_rows: count,
     };
 
-    runtime::run(with_write_deadline(
+    let mutations_confirmed = runtime::run(with_write_deadline(
         state.deadline,
         context,
         write_mutations(
             Arc::clone(&state.client),
             mutations,
             state.emulator_retry_route,
+            state.write_options.clone(),
             context,
         ),
     ))
@@ -776,6 +885,9 @@ fn flush_buffer(state: &mut CopyGlobalState) -> Result<(), String> {
     })??;
 
     state.rows_written += count as u64;
+    if state.write_options.commit_stats {
+        state.totals.confirm(mutations_confirmed);
+    }
     Ok(())
 }
 
@@ -784,8 +896,8 @@ fn flush_buffer(state: &mut CopyGlobalState) -> Result<(), String> {
 async fn with_write_deadline(
     deadline: Option<std::time::Instant>,
     context: CopyBatchContext,
-    write: impl std::future::Future<Output = Result<(), String>>,
-) -> Result<(), String> {
+    write: impl std::future::Future<Output = Result<Option<i64>, String>>,
+) -> Result<Option<i64>, String> {
     let Some(deadline) = deadline else {
         return write.await;
     };
@@ -806,15 +918,16 @@ async fn write_mutations(
     client: Arc<DatabaseClient>,
     mutations: Vec<Mutation>,
     emulator_retry_route: EmulatorRetryRoute,
+    options: WriteOptions,
     context: CopyBatchContext,
-) -> Result<(), String> {
+) -> Result<Option<i64>, String> {
     let mut attempt = 1;
     loop {
-        match build_copy_write_transaction(&client)
+        match build_copy_write_transaction(&client, &options)
             .write(mutations.clone())
             .await
         {
-            Ok(_) => return Ok(()),
+            Ok(response) => return Ok(response.commit_stats.map(|s| s.mutation_count)),
             Err(e)
                 if emulator_retry_route == EmulatorRetryRoute::ExplicitEndpointFallback
                     && attempt < EXPLICIT_EMULATOR_WRITE_MAX_ATTEMPTS
@@ -834,10 +947,20 @@ fn copy_transaction_retry_policy() -> BasicTransactionRetryPolicy {
         .with_total_timeout(WRITE_TRANSACTION_TOTAL_TIMEOUT)
 }
 
-fn build_copy_write_transaction(client: &DatabaseClient) -> WriteOnlyTransaction {
-    client
+fn build_copy_write_transaction(
+    client: &DatabaseClient,
+    options: &WriteOptions,
+) -> WriteOnlyTransaction {
+    let mut tx = client
         .write_only_transaction()
-        .with_retry_policy(copy_transaction_retry_policy())
+        .set_return_commit_stats(options.commit_stats);
+    if let Some(tag) = &options.transaction_tag {
+        tx = tx.set_transaction_tag(tag);
+    }
+    if let Some(priority) = &options.commit_priority {
+        tx = tx.set_commit_priority(priority.clone());
+    }
+    tx.with_retry_policy(copy_transaction_retry_policy())
         .with_begin_attempt_timeout(WRITE_BEGIN_ATTEMPT_TIMEOUT)
         .with_begin_retry_policy(
             SpannerRetryPolicy::new()
@@ -1255,6 +1378,27 @@ mod tests {
     }
 
     #[test]
+    fn partial_stats_are_never_reported_as_complete() {
+        for missing in [None, Some(-1)] {
+            let mut totals = CommitTotals::default();
+            totals.confirm(Some(0));
+            totals.confirm(Some(20));
+            assert_eq!(totals.summary(), "; confirmed_batches=2; mutation_count=20");
+            totals.confirm(missing);
+            totals.confirm(Some(7));
+            assert_eq!(
+                totals.summary(),
+                "; confirmed_batches=4; mutation_count=unavailable"
+            );
+        }
+        let mut totals = CommitTotals::default();
+        for _ in 0..3 {
+            totals.confirm(Some(i64::MAX));
+        }
+        assert!(totals.summary().ends_with("unavailable"));
+    }
+
+    #[test]
     fn copy_option_names_reject_unknown_names_deterministically() {
         let opts = options(&[
             ("columns", "Id"),
@@ -1267,7 +1411,7 @@ mod tests {
             err,
             "Unknown COPY FORMAT spanner option(s): a_typo, z_typo. Recognized options: \
              database_path, project, instance, database, endpoint, endpoint_mode, dialect, mode, \
-             mutation_batch_size, write_timeout_ms, columns"
+             mutation_batch_size, write_timeout_ms, transaction_tag, commit_priority, commit_stats, columns"
         );
     }
 
@@ -1331,7 +1475,7 @@ mod tests {
                 .await
                 .unwrap_err();
                 assert!(err.contains("unknown") && err.contains("confirmed_rows_before_batch=7"));
-                with_write_deadline(None, context, async { Ok(()) })
+                with_write_deadline(None, context, async { Ok(None) })
                     .await
                     .unwrap();
             });
@@ -1385,6 +1529,7 @@ mod tests {
             client,
             fake_mutations(context.batch_rows),
             EmulatorRetryRoute::None,
+            WriteOptions::default(),
             context,
         )
         .await
@@ -1414,6 +1559,7 @@ mod tests {
             client,
             fake_mutations(context.batch_rows),
             EmulatorRetryRoute::None,
+            WriteOptions::default(),
             context,
         )
         .await

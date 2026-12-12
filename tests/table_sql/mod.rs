@@ -288,6 +288,232 @@ impl Fixture {
 }
 
 #[test]
+fn copy_interrupt_cannot_preempt_the_active_flush() {
+    // Fire the real connection interrupt from the server before replying to
+    // Begin or Commit. There are no sleeps or dependency on scheduler timing.
+    for (before_commit, at) in [(true, 1), (false, 1), (false, 2)] {
+        let mut mock = MockSpanner::new();
+        let conn = super::open_extension_connection();
+        let trigger = conn.interrupt_handle();
+        let mut begins = 0;
+        mock.expect_begin_transaction().returning(move |_| {
+            begins += 1;
+            if before_commit && begins == at {
+                trigger.interrupt();
+            }
+            Ok(Response::new(proto::Transaction {
+                id: vec![begins],
+                ..Default::default()
+            }))
+        });
+        let commits = Arc::new(Mutex::new(Vec::new()));
+        let observed = commits.clone();
+        let trigger = conn.interrupt_handle();
+        mock.expect_commit().returning(move |req| {
+            let req = req.into_inner();
+            assert_eq!(req.mutations.len(), 1);
+            let mut ids = observed.lock().unwrap();
+            ids.push(req.transaction);
+            if !before_commit && ids.len() == at as usize {
+                trigger.interrupt();
+            }
+            Ok(Response::new(proto::CommitResponse {
+                commit_timestamp: Some(prost_types::Timestamp {
+                    seconds: 200,
+                    nanos: 0,
+                }),
+                ..Default::default()
+            }))
+        });
+        let fixture = Fixture::with_mock(mock);
+        let sql = format!(
+            "COPY (SELECT i AS Id, i AS Val, 'row' AS TextVal FROM range(4) r(i))
+             TO 'Probe' (FORMAT spanner, mutation_batch_size 1, write_timeout_ms 12000,
+             database_path 'projects/test/instances/test/databases/test', endpoint '{}')",
+            fixture.endpoint
+        );
+        let error = conn.execute_batch(&sql).unwrap_err().to_string();
+        assert!(error.to_lowercase().contains("interrupt"), "{error}");
+        // On 2.0.1 all four rows are in one native flush. Its Context has
+        // no interrupt getter. Keep this characterization test until the
+        // callback can observe cancellation, then tighten the documented bound.
+        let expected: Vec<_> = (1..=4)
+            .map(|i| Some(proto::commit_request::Transaction::TransactionId(vec![i])))
+            .collect();
+        assert_eq!(*commits.lock().unwrap(), expected);
+        assert_eq!(count(&conn, "SELECT 42::BIGINT"), 42);
+    }
+}
+
+#[test]
+fn copy_transaction_options_survive_aborts_and_batch_boundaries() {
+    let mut mock = MockSpanner::new();
+    let begins = Arc::new(Mutex::new(Vec::new()));
+    let commits = Arc::new(Mutex::new(Vec::new()));
+    let seen = begins.clone();
+    mock.expect_begin_transaction().returning(move |req| {
+        let mut seen = seen.lock().unwrap();
+        seen.push(req.into_inner());
+        Ok(Response::new(proto::Transaction {
+            id: vec![seen.len() as u8],
+            ..Default::default()
+        }))
+    });
+    let seen = commits.clone();
+    mock.expect_commit().returning(move |req| {
+        let mut seen = seen.lock().unwrap();
+        seen.push(req.into_inner());
+        match seen.len() {
+            1 => Err(Status::aborted("aborted before commit")),
+            4 => Err(Status::invalid_argument("deliberate permanent rejection")),
+            _ => Ok(Response::new(proto::CommitResponse {
+                commit_timestamp: Some(prost_types::Timestamp {
+                    seconds: 200,
+                    nanos: 0,
+                }),
+                commit_stats: Some(proto::commit_response::CommitStats { mutation_count: 5 }),
+                ..Default::default()
+            })),
+        }
+    });
+    let fixture = Fixture::with_mock(mock);
+    let conn = fixture.connection();
+    conn.execute_batch("SET spanner_database_role='writer'; SET threads=8")
+        .unwrap();
+    let tag = "t".repeat(50);
+    let sql = format!(
+        "COPY (SELECT i AS Id, i AS Val, 'row' AS TextVal FROM range(5) r(i))
+         TO 'Probe' (FORMAT spanner, mutation_batch_size 1, transaction_tag '{tag}',
+         commit_priority 'LoW', commit_stats true, RETURN_STATS)"
+    );
+    let err = conn.execute_batch(&sql).unwrap_err().to_string();
+    for part in [
+        "deliberate permanent rejection",
+        "rows_written=2",
+        "batch_row_range=3..=3",
+        "confirmed_batches=2",
+        "mutation_count=10",
+    ] {
+        assert!(err.contains(part), "{err}");
+    }
+    assert!(!err.contains(&tag));
+    let begins = begins.lock().unwrap();
+    let commits = commits.lock().unwrap();
+    assert_eq!((begins.len(), commits.len()), (4, 4));
+    for (i, (begin, commit)) in begins.iter().zip(commits.iter()).enumerate() {
+        assert!(begin.session.ends_with("/test-writer"));
+        assert_eq!(begin.session, commit.session);
+        assert_eq!(begin.request_options, commit.request_options);
+        let opts = commit.request_options.as_ref().unwrap();
+        assert_eq!(opts.transaction_tag, tag);
+        assert!(opts.request_tag.is_empty());
+        assert_eq!(opts.priority, proto::request_options::Priority::Low as i32);
+        assert!(commit.return_commit_stats);
+        assert_eq!(
+            commit.transaction,
+            Some(proto::commit_request::Transaction::TransactionId(vec![
+                i as u8 + 1
+            ]))
+        );
+        assert_eq!(commit.mutations.len(), 1);
+    }
+    assert_eq!(commits[0].mutations, commits[1].mutations);
+    assert_ne!(commits[1].mutations, commits[2].mutations);
+    assert_ne!(commits[2].mutations, commits[3].mutations);
+    assert_eq!(count(&conn, "SELECT 1::BIGINT"), 1);
+}
+
+#[test]
+fn prepared_copy_keeps_bound_options_and_fresh_copy_uses_defaults() {
+    let mut mock = MockSpanner::new();
+    let attempt = AtomicUsize::new(0);
+    mock.expect_begin_transaction().returning(move |_| {
+        Ok(Response::new(proto::Transaction {
+            id: vec![attempt.fetch_add(1, Ordering::SeqCst) as u8 + 1],
+            ..Default::default()
+        }))
+    });
+    let commits = Arc::new(Mutex::new(Vec::new()));
+    let seen = commits.clone();
+    mock.expect_commit().returning(move |req| {
+        seen.lock().unwrap().push(req.into_inner());
+        Ok(Response::new(proto::CommitResponse {
+            commit_timestamp: Some(prost_types::Timestamp {
+                seconds: 200,
+                nanos: 0,
+            }),
+            ..Default::default()
+        }))
+    });
+    let fixture = Fixture::with_mock(mock);
+    let conn = fixture.connection();
+    let input = "(SELECT 1::BIGINT AS Id, 2::BIGINT AS Val, 'test' AS TextVal)";
+    conn.execute_batch(&format!(
+        "SET spanner_database_role='writer';
+         PREPARE tagged AS COPY {input} TO 'Probe' (FORMAT spanner,
+            transaction_tag '_op=copy', commit_priority 'high', commit_stats true);
+         SET spanner_database_role='other'"
+    ))
+    .unwrap();
+    for _ in 0..2 {
+        assert_eq!(count(&conn, "EXECUTE tagged"), 1);
+    }
+    conn.execute_batch(&format!(
+        "COPY {input} TO 'Probe' (FORMAT spanner,
+            transaction_tag NULL, commit_priority NULL, commit_stats NULL)"
+    ))
+    .unwrap();
+    let commits = commits.lock().unwrap();
+    assert_eq!(commits.len(), 3);
+    for commit in &commits[..2] {
+        let opts = commit.request_options.as_ref().unwrap();
+        // Preserve bytes on the wire. Spanner strips leading underscores
+        // when recording tags, so users should avoid them.
+        assert_eq!(opts.transaction_tag, "_op=copy");
+        assert_eq!(opts.priority, proto::request_options::Priority::High as i32);
+        assert!(commit.session.ends_with("/test-writer"));
+        assert!(commit.return_commit_stats);
+    }
+    let fresh = &commits[2];
+    assert!(fresh.session.ends_with("/test-other"));
+    let opts = fresh.request_options.clone().unwrap_or_default();
+    assert_eq!(opts.priority, 0);
+    assert!(opts.transaction_tag.is_empty());
+    assert!(!fresh.return_commit_stats);
+}
+
+#[test]
+fn copy_rejects_invalid_transaction_options_before_discovery() {
+    let fixture = Fixture::new();
+    let conn = fixture.connection();
+    for (name, value) in [
+        ("transaction_tag", format!("'{}'", "s".repeat(51))),
+        ("transaction_tag", "'test\nsecret'".into()),
+        ("transaction_tag", "'テスト'".into()),
+        ("transaction_tag", "42".into()),
+        ("transaction_tag", "['secret']".into()),
+        ("transaction_tag", "'tag'||chr(0)||'secret'".into()),
+        ("commit_priority", "'urgent'".into()),
+        ("commit_priority", "['low']".into()),
+        ("commit_stats", "'sometimes'".into()),
+        ("commit_stats", "1".into()),
+        ("commit_stats", "['true']".into()),
+    ] {
+        let error = conn
+            .execute_batch(&format!(
+                "COPY (SELECT 1 WHERE false) TO 'Probe' (FORMAT spanner, {name} {value})"
+            ))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains(name) && !error.contains("secret") && !error.contains("Unknown COPY"),
+            "{error}"
+        );
+    }
+    assert!(fixture.records.lock().unwrap().is_empty());
+}
+
+#[test]
 fn copy_deadline_stops_after_an_unconfirmed_commit() {
     let mut mock = MockSpanner::new();
     mock.expect_begin_transaction().returning(|_| {
@@ -302,6 +528,10 @@ fn copy_deadline_stops_after_an_unconfirmed_commit() {
     mock.expect_commit().returning(move |req| {
         assert!(req.get_ref().session.ends_with("/test-writer"));
         assert_eq!(req.get_ref().mutations.len(), 1);
+        assert!(!req.get_ref().return_commit_stats);
+        let opts = req.get_ref().request_options.clone().unwrap_or_default();
+        assert!(opts.transaction_tag.is_empty());
+        assert_eq!(opts.priority, 0);
         if observed.fetch_add(1, Ordering::SeqCst) == 1 {
             // Withhold the second acknowledgement until the client has returned.
             // A bounded wait also fails the test if the client ignores its deadline.
@@ -319,7 +549,7 @@ fn copy_deadline_stops_after_an_unconfirmed_commit() {
     });
     let fixture = Fixture::with_mock(mock);
     let conn = fixture.connection();
-    conn.execute_batch("SET spanner_database_role=\x27writer\x27")
+    conn.execute_batch("SET spanner_database_role='writer'")
         .unwrap();
     let error = conn
         .execute_batch(

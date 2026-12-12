@@ -31,10 +31,25 @@ COPY (SELECT 1::BIGINT AS Id WHERE false) TO 'CopyTarget' (FORMAT spanner, write
 ----
 write_timeout_ms must be between
 
+statement error
+COPY (SELECT 1::BIGINT AS Id WHERE false) TO 'CopyTarget' (FORMAT spanner, transaction_tag 'invalid-tag-01234567890123456789012345678901234567890123456789');
+----
+transaction_tag requires at most 50 printable ASCII characters
+
+statement error
+COPY (SELECT 1::BIGINT AS Id WHERE false) TO 'CopyTarget' (FORMAT spanner, commit_priority 'urgent');
+----
+commit_priority must be
+
+statement error
+COPY (SELECT 1::BIGINT AS Id WHERE false) TO 'CopyTarget' (FORMAT spanner, commit_stats 'sometimes');
+----
+commit_stats must be true or false
+
 # --- basic COPY and read-back ---
 
 statement ok
-COPY (SELECT CAST(900 AS BIGINT) AS Id, 'sqllogic_alice' AS Name, CAST(1.5 AS DOUBLE) AS Value) TO 'CopyTarget' (FORMAT spanner);
+COPY (SELECT CAST(900 AS BIGINT) AS Id, 'sqllogic_alice' AS Name, CAST(1.5 AS DOUBLE) AS Value) TO 'CopyTarget' (FORMAT spanner, transaction_tag 'app=sql,op=copy', commit_priority 'low', commit_stats true);
 
 statement ok
 COPY (SELECT CAST(899 AS BIGINT) AS Id, 'explicit_dialect' AS Name, CAST(1.25 AS DOUBLE) AS Value) TO 'CopyTarget' (FORMAT spanner, dialect 'googlesql', write_timeout_ms '0');
