@@ -40,6 +40,16 @@ SELECT IF(table_type = 'VIEW', 1, error('expected case-insensitive table type fi
 statement ok
 SELECT IF(table_name = 'ScalarTypes', 1, error('expected explicit dialect override')) FROM spanner_tables(dialect := 'googlesql', table_name := 'ScalarTypes');
 
+query I
+SELECT count(*) FROM spanner_tables(request_tag := 'app=sql,op=list', table_name := 'ScalarTypes');
+----
+1
+
+statement error
+SELECT * FROM spanner_tables(request_tag := 'invalid-tag-01234567890123456789012345678901234567890123456789');
+----
+request_tag requires at most 50 printable ASCII characters
+
 statement error
 SELECT * FROM spanner_tables(dialect := 'not-a-dialect');
 ----
