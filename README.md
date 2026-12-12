@@ -22,7 +22,7 @@ brew install cargo-sweep
 
 ## Known Issues and Limitations
 
-The `0.5.0-alpha.3` development version targets DuckDB 2.0.1. The extension ABI and Rust API remain experimental.
+The `0.5.0-alpha.4` development version targets DuckDB 2.0.1. The extension ABI and Rust API remain experimental.
 
 - This experimental branch targets exact DuckDB `v2.0.1` through
   `duckdb-neo =0.20001.0` and its native C API v2 entrypoint. Configuration,
