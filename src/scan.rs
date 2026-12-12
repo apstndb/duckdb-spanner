@@ -26,13 +26,16 @@ pub struct ScanBindData {
     use_data_boost: bool,
     max_parallelism: Option<i64>,
     index: String,
+    keys: KeySet,
     timestamp_bound: Option<crate::bind_utils::TimestampBoundConfig>,
     priority: Option<Priority>,
     stream_timeout_policy: streaming::StreamTimeoutPolicy,
+    rpc_timeout: Option<std::time::Duration>,
     columns: Vec<ColumnInfo>,
 }
 
 pub struct ScanInitData {
+    progress: Arc<crate::duck::ScanProgress>,
     streaming: streaming::StreamingState<Row>,
     projected_columns: Vec<usize>,
 }
@@ -60,7 +63,14 @@ impl VTab for SpannerScanVTab {
                 use_data_boost,
                 max_parallelism,
             )?;
+            let rpc_timeout = crate::config::rpc_attempt_timeout(bind)?;
             let index = crate::bind_utils::get_named_string(bind, "index").unwrap_or_default();
+            let points = bind.dynamic_parameter("keys");
+            let ranges = bind.dynamic_parameter("key_ranges");
+            let selected = points.is_some() || ranges.is_some();
+            if selected && !index.is_empty() {
+                return Err("Explicit primary keys cannot be combined with an index".into());
+            }
             let timestamp_bound = crate::bind_utils::resolve_timestamp_bound(
                 crate::bind_utils::get_named_int64(bind, "exact_staleness_secs"),
                 crate::bind_utils::get_named_int64(bind, "max_staleness_secs"),
@@ -81,15 +91,36 @@ impl VTab for SpannerScanVTab {
             // If not, auto-detects via INFORMATION_SCHEMA.DATABASE_OPTIONS.
             let schema_profile = profile.clone();
             let schema_table = table.clone();
-            let columns = runtime::run_bounded(
+            let (columns, key_names, dialect) = runtime::run_bounded(
                 "Spanner table schema discovery",
                 runtime::METADATA_DISCOVERY_TIMEOUT,
                 async move {
                     let client = client::get_or_create_client(&schema_profile).await?;
-                    schema::discover_table_schema(&client, &schema_table, dialect, &schema_profile)
-                        .await
+                    let dialect = schema::resolve_dialect(dialect, || {
+                        schema::detect_dialect(&client, &schema_profile)
+                    })
+                    .await?;
+                    let columns = schema::discover_table_schema(
+                        &client,
+                        &schema_table,
+                        dialect.clone(),
+                        &schema_profile,
+                    )
+                    .await?;
+                    let key_names = if selected {
+                        schema::primary_key_columns(&client, &schema_table, dialect.clone()).await?
+                    } else {
+                        Vec::new()
+                    };
+                    Ok::<_, SpannerError>((columns, key_names, dialect))
                 },
             )??;
+
+            let keys = if selected {
+                crate::scan_keys::build(points, ranges, &key_names, &columns)?
+            } else {
+                KeySet::all()
+            };
 
             // Register output columns with DuckDB
             for (index, col) in columns.iter().enumerate() {
@@ -107,6 +138,13 @@ impl VTab for SpannerScanVTab {
                 bind.add_result_column(&col.name, logical_type)?;
             }
 
+            // PostgreSQL metadata names the default schema "public", while the
+            // Spanner Read API addresses a default-schema table by its bare name.
+            let table = if dialect == DatabaseDialect::Postgresql {
+                table.strip_prefix("public.").unwrap_or(&table).to_owned()
+            } else {
+                table
+            };
             Ok(ScanBindData {
                 profile,
                 table,
@@ -114,9 +152,11 @@ impl VTab for SpannerScanVTab {
                 use_data_boost,
                 max_parallelism,
                 index,
+                keys,
                 timestamp_bound,
                 priority,
                 stream_timeout_policy,
+                rpc_timeout,
                 columns,
             })
         })
@@ -144,13 +184,20 @@ impl VTab for SpannerScanVTab {
             let profile = bind_data.profile.clone();
             let table = bind_data.table.clone();
             let index = bind_data.index.clone();
+            let keys = bind_data.keys.clone();
             let parallelism_mode = bind_data.parallelism_mode;
             let use_data_boost = bind_data.use_data_boost;
             let max_parallelism = bind_data.max_parallelism;
             let timestamp_bound = bind_data.timestamp_bound.clone();
             let priority = bind_data.priority.clone();
+            let rpc_timeout = bind_data.rpc_timeout;
             let stream_timeout_policy = bind_data.stream_timeout_policy;
 
+            let progress = init
+                .progress
+                .ok_or("missing Spanner scan progress")?
+                .clone();
+            let worker_progress = progress.clone();
             let streaming = streaming::StreamingState::spawn(
                 vector_size,
                 stream_timeout_policy,
@@ -163,17 +210,18 @@ impl VTab for SpannerScanVTab {
 
                     let col_refs: Vec<&str> = column_names.iter().map(|s| s.as_str()).collect();
 
+                    let read =
+                        build_read_request(&table, &col_refs, &index, keys, priority, rpc_timeout);
                     if parallelism_mode.uses_partitioned_api() {
                         match stream_partitioned_read(
                             &client,
                             &tx,
-                            &table,
-                            &col_refs,
-                            &index,
+                            read.clone(),
+                            rpc_timeout,
                             timestamp_bound.as_ref(),
-                            priority.clone(),
                             use_data_boost,
                             max_parallelism,
+                            worker_progress.clone(),
                             rows_delivered.clone(),
                             cancellation.clone(),
                         )
@@ -195,26 +243,19 @@ impl VTab for SpannerScanVTab {
                         }
                     }
 
+                    worker_progress.begin(0);
                     if cancellation.is_cancelled() {
                         return Ok(());
                     }
-                    stream_single_read(
-                        &client,
-                        &tx,
-                        &table,
-                        &col_refs,
-                        &index,
-                        timestamp_bound.as_ref(),
-                        priority.clone(),
-                        &cancellation,
-                    )
-                    .await
+                    stream_single_read(&client, &tx, read, timestamp_bound.as_ref(), &cancellation)
+                        .await
                 },
             )?;
 
             init.set_max_threads(1);
 
             Ok(ScanInitData {
+                progress,
                 streaming,
                 projected_columns,
             })
@@ -233,6 +274,7 @@ impl VTab for SpannerScanVTab {
                 Some(batch) => batch,
                 None => {
                     output.set_len(0)?;
+                    init_data.progress.finish();
                     return Ok(());
                 }
             };
@@ -326,6 +368,12 @@ impl VTab for SpannerScanVTab {
                 "min_read_timestamp".to_string(),
                 LogicalTypeHandle::from(LogicalTypeId::Varchar),
             ),
+            ("keys".to_string(), LogicalTypeId::Any.into()),
+            ("key_ranges".to_string(), LogicalTypeId::Any.into()),
+            (
+                "rpc_attempt_timeout_ms".to_string(),
+                LogicalTypeHandle::from(LogicalTypeId::Bigint),
+            ),
             (
                 "priority".to_string(),
                 LogicalTypeHandle::from(LogicalTypeId::Varchar),
@@ -333,6 +381,9 @@ impl VTab for SpannerScanVTab {
         ])
     }
 
+    fn reports_progress() -> bool {
+        true
+    }
     fn supports_pushdown() -> bool {
         true
     }
@@ -344,13 +395,12 @@ impl VTab for SpannerScanVTab {
 async fn stream_partitioned_read(
     client: &DatabaseClient,
     tx: &mpsc::Sender<Result<Row, SpannerError>>,
-    table: &str,
-    column_names: &[&str],
-    index: &str,
+    read: ReadRequest,
+    rpc_timeout: Option<std::time::Duration>,
     timestamp_bound: Option<&crate::bind_utils::TimestampBoundConfig>,
-    priority: Option<Priority>,
     data_boost_enabled: bool,
     max_parallelism: Option<i64>,
+    progress: Arc<crate::duck::ScanProgress>,
     rows_delivered: Arc<AtomicBool>,
     cancellation: CancellationToken,
 ) -> Result<(), SpannerError> {
@@ -363,7 +413,6 @@ async fn stream_partitioned_read(
         batch_tx = batch_tx.build() => batch_tx?,
     };
 
-    let read = build_read_request(table, column_names, index, priority);
     let partitions = tokio::select! {
         _ = cancellation.cancelled() => return Ok(()),
         partitions = batch_tx.partition_read(
@@ -378,6 +427,7 @@ async fn stream_partitioned_read(
     // Partitions embed the transaction selector, so any session can execute them
     // against the same consistent snapshot. `max_parallelism` is both the
     // partition-count hint above and a local worker cap.
+    progress.begin(partitions.len());
     let permits = runtime::partition_worker_limit(partitions.len(), max_parallelism);
     let tx = tx.clone();
     let client = client.clone();
@@ -388,9 +438,13 @@ async fn stream_partitioned_read(
         move |partition, cancellation| {
             let tx = tx.clone();
             let client = client.clone();
+            let progress = progress.clone();
             let rows_delivered = rows_delivered.clone();
             async move {
-                let partition = partition.set_data_boost(data_boost_enabled);
+                let mut partition = partition.set_data_boost(data_boost_enabled);
+                if let Some(timeout) = rpc_timeout {
+                    partition = partition.with_attempt_timeout(timeout);
+                }
                 let Some(iter) =
                     runtime::await_or_cancel(&cancellation, partition.execute(&client)).await
                 else {
@@ -410,6 +464,7 @@ async fn stream_partitioned_read(
                     }
                     rows_delivered.store(true, Ordering::SeqCst);
                 }
+                progress.complete_partition();
                 Ok::<(), SpannerError>(())
             }
         },
@@ -430,11 +485,8 @@ async fn stream_partitioned_read(
 async fn stream_single_read(
     client: &DatabaseClient,
     tx: &mpsc::Sender<Result<Row, SpannerError>>,
-    table: &str,
-    column_names: &[&str],
-    index: &str,
+    read: ReadRequest,
     timestamp_bound: Option<&crate::bind_utils::TimestampBoundConfig>,
-    priority: Option<Priority>,
     cancellation: &CancellationToken,
 ) -> Result<(), SpannerError> {
     let mut spanner_tx = client.single_use();
@@ -446,7 +498,6 @@ async fn stream_single_read(
     }
     let spanner_tx = spanner_tx.build();
 
-    let read = build_read_request(table, column_names, index, priority);
     let Some(iter) = runtime::await_or_cancel(cancellation, spanner_tx.execute_read(read)).await
     else {
         return Ok(());
@@ -479,17 +530,22 @@ fn build_read_request(
     table: &str,
     column_names: &[&str],
     index: &str,
+    keys: KeySet,
     priority: Option<Priority>,
+    rpc_timeout: Option<std::time::Duration>,
 ) -> ReadRequest {
     let columns = column_names.iter().copied();
     let builder = ReadRequest::builder(table, columns);
     let mut builder = if index.is_empty() {
-        builder.with_keys(KeySet::all())
+        builder.with_keys(keys)
     } else {
-        builder.with_index(index, KeySet::all())
+        builder.with_index(index, keys)
     };
     if let Some(priority) = priority {
         builder = builder.set_priority(priority);
+    }
+    if let Some(timeout) = rpc_timeout {
+        builder = builder.with_attempt_timeout(timeout);
     }
     builder.build()
 }
@@ -541,7 +597,6 @@ mod tests {
     use google_cloud_spanner::model;
     use google_cloud_spanner::types::{Type, TypeCode};
     use google_cloud_spanner::value::{ToValue, Value as SpannerValue};
-    use prost_types::value::Kind as ProtoKind;
 
     struct TestRow(Vec<SpannerValue>);
 
@@ -563,13 +618,6 @@ mod tests {
             .set_code(model::TypeCode::Array)
             .set_array_element_type(element_type)
             .into()
-    }
-
-    fn list_value(values: Vec<prost_types::Value>) -> SpannerValue {
-        prost_types::Value {
-            kind: Some(ProtoKind::ListValue(prost_types::ListValue { values })),
-        }
-        .to_value()
     }
 
     #[test]
@@ -604,12 +652,8 @@ mod tests {
             },
         ];
         let rows = vec![TestRow(vec![
-            list_value(vec![prost_types::Value {
-                kind: Some(ProtoKind::StringValue("1".to_string())),
-            }]),
-            list_value(vec![prost_types::Value {
-                kind: Some(ProtoKind::StringValue("not-a-bool".to_string())),
-            }]),
+            vec!["1"].to_value(),
+            vec!["not-a-bool"].to_value(),
         ])];
         let context = crate::test_support::connection();
         let mut output = DataChunkHandle::new(

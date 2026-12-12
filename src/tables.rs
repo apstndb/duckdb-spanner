@@ -186,10 +186,10 @@ async fn list_tables(
     let mut rows = Vec::new();
     while let Some(row) = iter.next().await.transpose()? {
         rows.push(TableRow {
-            table_schema: row.try_get(0)?,
-            table_name: row.try_get(1)?,
-            table_type: row.try_get(2)?,
-            parent_table_name: row.try_get(3)?,
+            table_schema: row.get(0)?,
+            table_name: row.get(1)?,
+            table_type: row.get(2)?,
+            parent_table_name: row.get(3)?,
         });
     }
     Ok(rows)

@@ -17,36 +17,44 @@ TEST_DUCKDB_VERSION = "v9.8.7"
 
 
 class PackageReleaseAssetsTests(unittest.TestCase):
-    def test_workflow_selects_each_platform_artifact_for_configured_version(self) -> None:
-        # Exercise the workflow's actual jq assignment: a stale version prefix
-        # leaves no platform key, losing the per-platform download artifact ID.
-        workflow = SCRIPT.parent.parent / ".github/workflows/ReleaseAssets.yml"
-        source = workflow.read_text()
-        start = source.index("          artifact_ids=$(jq")
-        end = source.index("          artifact_ids_csv=", start)
-        artifacts = [
+    def artifacts(self) -> list[dict]:
+        return [
             {
-                "name": f"spanner-{TEST_DUCKDB_VERSION}-extension-{platform}",
                 "id": index,
+                "name": f"spanner-{TEST_DUCKDB_VERSION}-extension-{platform}",
+                "digest": f"sha256:{index:064x}",
+                "size_in_bytes": 1024,
+                "expired": False,
             }
             for index, platform in enumerate(packaging.PLATFORMS, start=1)
         ]
-        environment = {
-            **os.environ,
-            "EXTENSION_NAME": "spanner",
-            "DUCKDB_VERSION": TEST_DUCKDB_VERSION,
-            "active_artifacts": json.dumps(artifacts),
-        }
-        result = subprocess.run(
-            [
-                "bash", "-eu", "-c",
-                source[start:end] + '\n printf "%s" "$artifact_ids"',
-            ],
-            env=environment,
+
+    def run_preflight(self, artifacts: list[dict]) -> subprocess.CompletedProcess[str]:
+        # Exercise the workflow's actual shell and jq, substituting only the API
+        # response. A synthetic version catches any leftover literal prefixes.
+        workflow = SCRIPT.parent.parent / ".github/workflows/ReleaseAssets.yml"
+        source = workflow.read_text()
+        start = source.index("          expected=$(")
+        fetch = source.index("          artifacts_json=$(gh api", start)
+        validate = source.index("          active_artifacts=", fetch)
+        end = source.index("          artifact_ids_csv=", validate)
+        script = source[start:fetch] + source[validate:end]
+        return subprocess.run(
+            ["bash", "-euo", "pipefail", "-c", script + '\n printf "%s" "$artifact_ids"'],
+            env={
+                **os.environ,
+                "EXTENSION_NAME": "spanner",
+                "DUCKDB_VERSION": TEST_DUCKDB_VERSION,
+                "artifacts_json": json.dumps({"artifacts": artifacts}),
+            },
             capture_output=True,
             text=True,
-            check=True,
         )
+
+    def test_workflow_selects_each_platform_artifact_for_configured_version(self) -> None:
+        artifacts = self.artifacts()
+        result = self.run_preflight([*reversed(artifacts), {**artifacts[0], "expired": True}])
+        self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(
             json.loads(result.stdout),
             {
@@ -54,6 +62,27 @@ class PackageReleaseAssetsTests(unittest.TestCase):
                 for index, platform in enumerate(packaging.PLATFORMS, 1)
             },
         )
+
+    def test_workflow_rejects_invalid_source_artifacts(self) -> None:
+        for field, value in [
+            ("id", 2),  # Same ID as the second platform.
+            ("id", 0),
+            ("id", 1.5),
+            ("id", "1"),
+            ("size_in_bytes", 0),
+            ("size_in_bytes", None),
+            ("size_in_bytes", -1),
+            ("size_in_bytes", 0.5),
+            ("expired", True),
+            ("digest", "sha256:1234"),
+            ("name", "spanner-v0.1.0-extension-linux_amd64"),
+        ]:
+            with self.subTest(field=field, value=value):
+                artifacts = self.artifacts()
+                artifacts[0][field] = value
+                result = self.run_preflight(artifacts)
+                self.assertEqual(result.returncode, 1, result.stderr)
+                self.assertIn("Source ", result.stderr)
 
     def create_inputs(self, root: Path) -> dict[str, bytes]:
         payloads = {}

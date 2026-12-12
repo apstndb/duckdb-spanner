@@ -29,9 +29,9 @@ impl ScalarCallbacks for Scalar {
     type InitData = ();
     fn exec(
         &self,
+        _: &Context,
         _: Option<&()>,
         _: Option<&mut ()>,
-        _ctx: &Context,
         input: &mut VectorCollection,
         output: Vector<'_, Unknown>,
     ) -> NeoResult<()> {
@@ -96,7 +96,7 @@ impl ScalarCallbacks for Scalar {
             output.set_size(count)?;
             let mut writer = output.writer()?;
             for (row, text) in strings.iter().enumerate() {
-                writer.set(row, text.as_deref())?;
+                writer.set_option(row, text.as_deref())?;
             }
             Ok(())
         })
@@ -1259,9 +1259,9 @@ mod tests {
             type InitData = ();
             fn exec(
                 &self,
+                _: &Context,
                 _: Option<&()>,
                 _: Option<&mut ()>,
-                _: &Context,
                 _: &mut VectorCollection,
                 _: Vector<'_, Unknown>,
             ) -> NeoResult<()> {

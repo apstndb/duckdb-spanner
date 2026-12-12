@@ -17,10 +17,12 @@ EXPECTED_SPANNER_FUNCTIONS = {
     "spanner_params",
     "spanner_query",
     "spanner_query_raw",
+    "spanner_query_plan",
     "spanner_query_variant",
     "spanner_scan",
     "spanner_scan_variant",
     "spanner_tables",
+    "spanner_table_sql",
     "spanner_typed",
     "spanner_value",
 }

@@ -24,8 +24,13 @@ use testcontainers::runners::AsyncRunner;
 use testcontainers::{ContainerAsync, GenericImage};
 
 const DEFAULT_IMAGE: &str = "gcr.io/cloud-spanner-emulator/emulator";
+// Keep both pins aligned with Makefile. 1.5.61 only ships for amd64.
+#[cfg(target_arch = "aarch64")]
 const DEFAULT_TAG: &str =
-    "1.5.56@sha256:18a56fd557011e50e1733a9232e8d17ec9bdd7e51f6cf7660f14c234479f4f36";
+    "1.5.60@sha256:7188cd12d9a343a174742dce4145f0940af6de678c97101b832315259a4f6579";
+#[cfg(not(target_arch = "aarch64"))]
+const DEFAULT_TAG: &str =
+    "1.5.61@sha256:70ec012f4c286ba2e7d5f38b81d1e2ddc6aef215553cbbad9239c194068a1b55";
 const DEFAULT_PROJECT_ID: &str = "emulator-project";
 const DEFAULT_INSTANCE_ID: &str = "emulator-instance";
 const GRPC_PORT: u16 = 9010;
@@ -118,7 +123,7 @@ impl SpanEmuBoost {
                 .iter()
                 .map(|dml| Statement::builder(dml.as_str()).build())
                 .collect();
-            let runner = data_client.read_write_transaction().build().await?;
+            let runner = data_client.read_write_transaction().build();
             runner
                 .run(async |tx| {
                     tx.execute_batch_update(stmts.clone()).await?;

@@ -87,7 +87,7 @@ class MakefileTestProfileTests(unittest.TestCase):
             capture_output=True,
             text=True,
         ).stdout
-        self.assertIn("-m pip install duckdb==2.0.0", output)
+        self.assertIn("-m pip install duckdb==2.0.1", output)
         self.assertNotIn("-m pip install duckdb==9.9.9", output)
 
     def test_every_runner_repairs_a_reused_virtualenv_before_execution(self) -> None:
@@ -105,7 +105,7 @@ class MakefileTestProfileTests(unittest.TestCase):
                     command, cwd=REPOSITORY_ROOT, check=True,
                     capture_output=True, text=True,
                 ).stdout
-                pin = '-m pip install --disable-pip-version-check "duckdb==2.0.0"'
+                pin = '-m pip install --disable-pip-version-check "duckdb==2.0.1"'
                 runner = ("scripts/run_sqllogictest_with_peg_parser.py" if "peg" in target
                           else "scripts/run_sqllogictest_checked.py")
                 self.assertLess(output.index(pin), output.index(runner))
@@ -115,6 +115,23 @@ class MakefileTestProfileTests(unittest.TestCase):
         self.assertIn("spanner_smoke.test", output)
         self.assertNotIn("tests/setup_sqllogic_db.sh", output)
         self.assertNotIn("docker run", output)
+
+    def test_native_emulator_pins_match_integration_and_ci(self) -> None:
+        rust = (REPOSITORY_ROOT / "tests/spanemuboost/mod.rs").read_text()
+        ci = (REPOSITORY_ROOT / ".github/workflows/MainDistributionPipeline.yml").read_text()
+        for arch, version in [("x86_64", "1.5.61"), ("arm64", "1.5.60"), ("aarch64", "1.5.60")]:
+            result = subprocess.run(
+                ["make", "--no-print-directory", "-f", "Makefile", "-f", "-", f"ARCH={arch}", "print-image"],
+                input="print-image:\n\t@echo $(EMULATOR_IMAGE)\n",
+                cwd=REPOSITORY_ROOT, capture_output=True, text=True, check=True,
+            )
+            image = result.stdout.strip().splitlines()[-1]
+            tag = image.split("emulator:")[1]
+            self.assertTrue(tag.startswith(version + "@sha256:"))
+            self.assertIn(tag, rust)
+            if arch == "x86_64":
+                self.assertIn("docker pull " + image, ci)
+                self.assertNotIn("runs-on: ubuntu-24.04-arm", ci.split("  sqllogictest:")[1])
 
     def test_default_profile_retains_the_emulator_suite(self) -> None:
         output = dry_run_test_profile(offline=False)

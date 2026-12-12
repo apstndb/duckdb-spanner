@@ -157,7 +157,7 @@ pub fn spanner_type_to_logical(spanner_type: &Type) -> Result<LogicalTypeHandle,
                     "ARRAY result type is missing element type metadata".to_string(),
                 )
             })?;
-            let child = spanner_type_to_logical(&element_type).map_err(|error| {
+            let child = spanner_type_to_logical(element_type).map_err(|error| {
                 SpannerError::Other(format!(
                     "Invalid ARRAY element result type metadata: {error}"
                 ))
@@ -312,13 +312,6 @@ fn struct_type(fields: Vec<model::struct_type::Field>) -> Type {
     model::Type::new()
         .set_code(model::TypeCode::Struct)
         .set_struct_type(model::StructType::new().set_fields(fields))
-        .into()
-}
-
-fn proto_type(code: model::TypeCode, fqn: &str) -> Type {
-    model::Type::new()
-        .set_code(code)
-        .set_proto_type_fqn(fqn)
         .into()
 }
 
@@ -590,7 +583,7 @@ impl<'a> SpannerTypeParser<'a> {
                 let fqn = self.parse_fqn()?.to_string();
                 self.skip_whitespace();
                 self.expect(b'>', "expected '>' to close PROTO")?;
-                Ok(proto_type(model::TypeCode::Proto, &fqn))
+                Ok(spanner_types::proto(fqn))
             }
             "ENUM" => {
                 self.skip_whitespace();
@@ -599,7 +592,7 @@ impl<'a> SpannerTypeParser<'a> {
                 let fqn = self.parse_fqn()?.to_string();
                 self.skip_whitespace();
                 self.expect(b'>', "expected '>' to close ENUM")?;
-                Ok(proto_type(model::TypeCode::Enum, &fqn))
+                Ok(spanner_types::proto_enum(fqn))
             }
             other => Err(self.error(
                 type_pos,
@@ -1856,7 +1849,7 @@ mod tests {
         let elem = t.array_element_type().unwrap();
         assert_eq!(elem.code(), TypeCode::Int64);
         assert_eq!(
-            raw_type(&elem).type_annotation,
+            raw_type(elem).type_annotation,
             model::TypeAnnotationCode::PgOid
         );
 
@@ -1910,7 +1903,7 @@ mod tests {
         assert_eq!(payload.code(), TypeCode::Array);
         let proto = payload.array_element_type().unwrap();
         assert_eq!(proto.code(), TypeCode::Proto);
-        assert_eq!(raw_type(&proto).proto_type_fqn, "my.package.Message");
+        assert_eq!(raw_type(proto).proto_type_fqn, "my.package.Message");
 
         assert_eq!(field_code(&struct_type.fields[2]), TypeCode::Struct);
         let kind: Type = (**struct_type.fields[3].r#type.as_ref().unwrap())

@@ -306,6 +306,33 @@ pub struct ColumnInfo {
     pub is_generated: bool,
 }
 
+/// Check the complete remote SELECT schema before a SQL table publishes rows.
+/// Accepted filters may reference columns absent from DuckDB's projection, and
+/// even a zero-row result must satisfy the bind-time comparison/type contract.
+pub(crate) fn validate_sql_table_result_schema(
+    expected: &[ColumnInfo],
+    names: &[String],
+    types: &[Type],
+) -> Result<(), SpannerError> {
+    if names.len() != expected.len() || types.len() != expected.len() {
+        return Err(SpannerError::Conversion(format!(
+            "SQL table result schema changed since bind: expected {} columns, received {} names and {} types",
+            expected.len(),
+            names.len(),
+            types.len()
+        )));
+    }
+    for (index, ((column, name), ty)) in expected.iter().zip(names).zip(types).enumerate() {
+        if column.name != *name || column.spanner_type != *ty {
+            return Err(SpannerError::Conversion(format!(
+                "SQL table result schema changed since bind at column {index} ({:?}): name or type mismatch",
+                column.name
+            )));
+        }
+    }
+    Ok(())
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum TableSchemaDiscoveryPolicy {
     Strict,
@@ -442,7 +469,7 @@ async fn detect_dialect_via_database_options(
     let mut iter = tx.execute_query(stmt).await?;
     match iter.next().await.transpose()? {
         Some(row) => {
-            let value: String = row.try_get(0)?;
+            let value: String = row.get(0)?;
             parse_database_dialect_option(&value)
         }
         None => Err(SpannerError::Other(
@@ -470,19 +497,17 @@ fn parse_database_dialect_option(value: &str) -> Result<DatabaseDialect, Spanner
 /// Discover the output schema of a SQL query using Plan mode.
 pub async fn discover_query_schema(
     client: &DatabaseClient,
-    sql: &str,
-    params_json: Option<&str>,
+    stmt: Statement,
 ) -> Result<Vec<ColumnInfo>, SpannerError> {
     let tx = client.single_use().build();
-    let stmt = crate::params::create_statement(sql, params_json)?.set_query_mode(QueryMode::Plan);
+    let sql = stmt.sql().to_owned();
+    let stmt = stmt.set_query_mode(QueryMode::Plan);
     let mut iter = tx.execute_query(stmt).await?;
 
-    // Consume the iterator to ensure metadata is fully populated
+    // Drain PLAN to surface late stream errors before accepting the schema.
     while let Some(_row) = iter.next().await.transpose()? {}
 
-    let metadata = iter.metadata().ok_or_else(|| {
-        SpannerError::Other(format!("No column metadata returned for query: {sql}"))
-    })?;
+    let metadata = iter.metadata();
     validate_query_metadata_cardinality(
         metadata.column_names().len(),
         metadata.column_types().len(),
@@ -581,10 +606,10 @@ async fn discover_table_schema_with_policy(
 
     let mut columns = Vec::new();
     while let Some(row) = iter.next().await.transpose()? {
-        let _table_schema: String = row.try_get(0)?;
-        let name: String = row.try_get(1)?;
-        let spanner_type_str: String = row.try_get(2)?;
-        let is_generated_str: String = row.try_get(3)?;
+        let _table_schema: String = row.get(0)?;
+        let name: String = row.get(1)?;
+        let spanner_type_str: String = row.get(2)?;
+        let is_generated_str: String = row.get(3)?;
 
         columns.push(parse_information_schema_column(
             dialect.clone(),
@@ -654,6 +679,45 @@ fn parse_information_schema_type(
             error.dialect
         ))
     })
+}
+
+/// Fetch the primary-key order only for explicitly selected Read API scans.
+pub(crate) async fn primary_key_columns(
+    client: &DatabaseClient,
+    table: &str,
+    dialect: DatabaseDialect,
+) -> Result<Vec<String>, SpannerError> {
+    let (schema, table) = split_schema_table(table);
+    let (schema_var, table_var, schema_arg, table_arg) = match dialect {
+        DatabaseDialect::Postgresql => ("$1", "$2", "p1", "p2"),
+        _ => ("@schema", "@table", "schema", "table"),
+    };
+    let sql = format!(
+        "SELECT k.column_name FROM information_schema.key_column_usage k
+        JOIN information_schema.table_constraints c
+          ON k.constraint_name = c.constraint_name AND k.constraint_schema = c.constraint_schema
+         AND k.table_name = c.table_name AND k.table_schema = c.table_schema
+        WHERE c.constraint_type = 'PRIMARY KEY' AND c.table_schema = {schema_var}
+          AND c.table_name = {table_var} ORDER BY k.ordinal_position"
+    );
+    let stmt = Statement::builder(sql)
+        .add_param(
+            schema_arg,
+            schema_value_for_table(dialect, schema).to_owned(),
+        )
+        .add_param(table_arg, table.to_owned())
+        .build();
+    let mut rows = client.single_use().build().execute_query(stmt).await?;
+    let mut names = Vec::new();
+    while let Some(row) = rows.next().await.transpose()? {
+        names.push(row.get(0)?);
+    }
+    if names.is_empty() {
+        return Err(SpannerError::Other(format!(
+            "No primary key found for {table}"
+        )));
+    }
+    Ok(names)
 }
 
 /// Build an INFORMATION_SCHEMA.COLUMNS query with dialect-appropriate parameter syntax.
@@ -729,6 +793,64 @@ mod tests {
     use super::*;
 
     const CONCURRENCY_TEST_TIMEOUT: Duration = Duration::from_secs(2);
+
+    #[test]
+    fn sql_table_result_schema_rejects_drift_and_preserves_type_annotations() {
+        let expected: Vec<_> = [
+            ("Id", google_cloud_spanner::types::int64()),
+            ("Amount", google_cloud_spanner::types::numeric()),
+        ]
+        .into_iter()
+        .map(|(name, spanner_type)| ColumnInfo {
+            name: name.into(),
+            spanner_type,
+            is_generated: false,
+        })
+        .collect();
+        let names = vec!["Id".into(), "Amount".into()];
+        let types = vec![
+            google_cloud_spanner::types::int64(),
+            google_cloud_spanner::types::numeric(),
+        ];
+        validate_sql_table_result_schema(&expected, &names, &types).unwrap();
+        for bad_names in [
+            vec!["Id".into()],
+            vec!["Id".into(), "Amount".into(), "Extra".into()],
+            vec!["Amount".into(), "Id".into()],
+            vec!["Id".into(), "Other".into()],
+        ] {
+            assert!(validate_sql_table_result_schema(&expected, &bad_names, &types).is_err());
+        }
+        assert!(validate_sql_table_result_schema(&expected, &names, &types[..1]).is_err());
+        let changed = vec![types[0].clone(), google_cloud_spanner::types::pg_numeric()];
+        assert_eq!(types[1].code(), changed[1].code());
+        assert!(validate_sql_table_result_schema(&expected, &names, &changed).is_err());
+    }
+
+    #[test]
+    fn sql_table_result_schema_checks_nested_metadata_instead_of_only_type_codes() {
+        let ty =
+            types::parse_spanner_type("ARRAY<STRUCT<value INT64, label STRING(MAX)>>").unwrap();
+        let expected = vec![ColumnInfo {
+            name: "Items".into(),
+            spanner_type: ty.clone(),
+            is_generated: false,
+        }];
+        let names = vec!["Items".into()];
+        validate_sql_table_result_schema(&expected, &names, std::slice::from_ref(&ty)).unwrap();
+        for changed in [
+            "ARRAY<STRUCT<value FLOAT64, label STRING(MAX)>>",
+            "ARRAY<STRUCT<value INT64, other STRING(MAX)>>",
+            "ARRAY<INT64>",
+        ] {
+            let actual = types::parse_spanner_type(changed).unwrap();
+            assert_eq!(ty.code(), actual.code());
+            assert!(
+                validate_sql_table_result_schema(&expected, &names, &[actual]).is_err(),
+                "{changed}"
+            );
+        }
+    }
 
     fn rpc_error(code: Code) -> SpannerError {
         SpannerError::from(GaxError::service(

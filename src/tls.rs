@@ -137,9 +137,7 @@ impl TlsSnapshot {
                 let chain = certificates(&cert_pem, CLIENT_CERT_OPTION)?;
                 let private = PrivateKeyDer::from_pem_slice(&key_pem)
                     .map_err(|_| error("Invalid PEM in spanner_tls_client_key_file"))?;
-                let signing_key = rustls::crypto::ring::default_provider()
-                    .key_provider
-                    .load_private_key(private)
+                let signing_key = rustls::crypto::ring::sign::any_supported_type(&private)
                     .map_err(|_| error("Invalid Omni client private key"))?;
                 let certified = rustls::sign::CertifiedKey::new(chain.clone(), signing_key);
                 // from_der also accepts an unknown match; prove it explicitly before

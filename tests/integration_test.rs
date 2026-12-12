@@ -1,5 +1,7 @@
 mod omni_tls;
+mod read_requests;
 mod spanemuboost;
+mod table_sql;
 mod tls_support;
 
 use std::ops::Deref;
@@ -20,6 +22,7 @@ use tokio::runtime::Runtime;
 // Shared test infrastructure
 // ═══════════════════════════════════════════════════════════════════════════
 
+#[allow(deprecated)] // Same MinGW-compatible provider as the extension.
 fn ensure_rustls_provider() {
     static PROVIDER: OnceLock<()> = OnceLock::new();
     PROVIDER.get_or_init(|| {
@@ -73,6 +76,9 @@ fn get_gsql_db() -> &'static spanemuboost::SpanEmuDatabase {
                         StringCol STRING(MAX), BytesCol BYTES(MAX), DateCol DATE, \
                         TimestampCol TIMESTAMP\
                     ) PRIMARY KEY (Id)".into(),
+                    "CREATE TABLE NullableKey (Id INT64, Label STRING(12)) PRIMARY KEY (Id)".into(),
+                    "CREATE TABLE SelectKeys (Label STRING(16) NOT NULL, Tenant INT64 NOT NULL)
+                     PRIMARY KEY (Tenant, Label)".into(),
                     "CREATE TABLE EmptyTable (Id INT64 NOT NULL, Name STRING(MAX)) PRIMARY KEY (Id)".into(),
                     "CREATE TABLE NumericTypes (\
                         Id INT64 NOT NULL, NumCol NUMERIC, JsonCol JSON\
@@ -110,6 +116,8 @@ fn get_gsql_db() -> &'static spanemuboost::SpanEmuDatabase {
                      VALUES (2, false, -100, 2.625, 'world', b'world', DATE '1999-12-31', TIMESTAMP '2000-01-01T00:00:00Z')".into(),
                     "INSERT INTO ScalarTypes (Id, BoolCol, Int64Col, Float64Col, StringCol, BytesCol, DateCol, TimestampCol) \
                      VALUES (3, NULL, NULL, NULL, NULL, NULL, NULL, NULL)".into(),
+                    "INSERT INTO NullableKey (Id, Label) VALUES (NULL,'null-key'),(10,'ten')".into(),
+                    "INSERT INTO SelectKeys (Tenant, Label) VALUES (1,'a'),(1,'b'),(2,'a')".into(),
                     "INSERT INTO NumericTypes (Id, NumCol, JsonCol) VALUES (1, 123.456789, JSON '{\"key\": \"value\"}')".into(),
                     "INSERT INTO NumericTypes (Id, NumCol, JsonCol) VALUES (2, -99999.999999999, NULL)".into(),
                     "INSERT INTO ArrayTypes (Id, IntArray, StrArray) VALUES (1, [10, 20, 30], ['a', 'b', 'c'])".into(),
@@ -161,14 +169,14 @@ trait RowColumnExt {
 
 impl RowColumnExt for SpannerRow {
     fn column<T: FromValue>(&self, idx: usize) -> google_cloud_spanner::Result<T> {
-        self.try_get(idx)
+        self.get(idx)
     }
 }
 
 fn numeric_column(row: &SpannerRow, idx: usize) -> bigdecimal::BigDecimal {
     row.raw_values()
         .get(idx)
-        .and_then(|value| value.try_as_string())
+        .and_then(|value| value.as_str())
         .expect("NUMERIC value should be encoded as string")
         .parse()
         .expect("valid NUMERIC decimal")
@@ -354,6 +362,14 @@ fn test_endpoint_mode_is_enforced_on_every_connection_surface() {
     let conn = open_extension_connection();
     let database = "projects/p/instances/i/databases/d";
     let cases = [
+        format!(
+            "SELECT * FROM spanner_query_plan('SELECT 1', database_path := '{database}', \
+             endpoint := 'http://custom.example', endpoint_mode := 'custom')"
+        ),
+        format!(
+            "SELECT * FROM spanner_table_sql('T', database_path := '{database}', \
+             endpoint := 'http://custom.example', endpoint_mode := 'custom')"
+        ),
         format!(
             "SELECT * FROM spanner_query('SELECT 1', database_path := '{database}', \
              endpoint := 'http://custom.example', endpoint_mode := 'custom')"
@@ -1221,6 +1237,120 @@ fn test_vtab_scan_basic() {
         .query_row(&format!("SELECT COUNT(*) FROM ({sql})"), [], |r| r.get(0))
         .unwrap();
     assert_eq!(count, 3);
+}
+
+#[test]
+fn explicit_primary_key_selectors() {
+    let conn = create_duckdb_connection();
+    for (args, expected) in [
+        ("keys := [1,3,3]::INTEGER[3]", vec![1, 3]),
+        ("keys := []", vec![]),
+        ("key_ranges := []", vec![]),
+        ("keys := NULL", vec![1, 2, 3]),
+        ("key_ranges := [{'start':1,'end':3}]", vec![1, 2]),
+        (
+            "key_ranges := [{'start':1,'end':3,'start_closed':false,'end_closed':true}]",
+            vec![2, 3],
+        ),
+        (
+            "key_ranges := [{'start':1,'end':3,'start_closed':false}]",
+            vec![2],
+        ),
+        (
+            "keys := [2], key_ranges := [{'start':1,'end':3,'end_closed':true}]",
+            vec![1, 2, 3],
+        ),
+    ] {
+        let sql = vtab_scan_sql_with("ScalarTypes", args);
+        let ids = conn
+            .prepare(&format!("SELECT Id FROM ({sql}) ORDER BY Id"))
+            .unwrap()
+            .query_map([], |r| r.get::<_, i64>(0))
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        assert_eq!(ids, expected, "{args}");
+    }
+    for (args, expected) in [
+        ("keys := [{'Label':'a','Tenant':2}]", "2a"),
+        (
+            "key_ranges := [{'start':{'Label':'b','Tenant':1},'end':{'Tenant':2,'Label':'a'},'end_closed':true}]",
+            "1b,2a",
+        ),
+    ] {
+        let sql = vtab_scan_sql_with("SelectKeys", args);
+        let got: String = conn
+            .query_row(
+                &format!(
+                    "SELECT string_agg(Tenant || Label, ',' ORDER BY Tenant, Label) FROM ({sql})"
+                ),
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(got, expected);
+    }
+    let sql = vtab_scan_sql_with("NullableKey", "keys := [NULL::BIGINT]");
+    let label: String = conn
+        .query_row(&format!("SELECT Label FROM ({sql})"), [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(label, "null-key");
+    let prepared = vtab_scan_sql_with("ScalarTypes", "keys := $1");
+    conn.execute_batch(&format!(
+        "PREPARE key_lookup AS SELECT sum(Id)::BIGINT FROM ({prepared})"
+    ))
+    .unwrap();
+    for (args, expected) in [
+        ("[1,2]", Some(3)),
+        ("[2,3]", Some(5)),
+        ("[]::BIGINT[]", None),
+    ] {
+        let got: Option<i64> = conn
+            .query_row(&format!("EXECUTE key_lookup({args})"), [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(got, expected);
+    }
+    for (table, args, error) in [
+        ("ScalarTypes", "keys := 1", "LIST"),
+        ("ScalarTypes", "keys := ['2']", "expects"),
+        (
+            "ScalarTypes",
+            "keys := [18446744073709551615::UBIGINT]",
+            "exceeds INT64",
+        ),
+        ("ScalarTypes", "keys := [], index := 'Secondary'", "index"),
+        ("ScalarTypes", "key_ranges := [{'start':1}]", "requires end"),
+        (
+            "ScalarTypes",
+            "key_ranges := [{'start':1,'end':3,'start_closed':1}]",
+            "BOOLEAN",
+        ),
+        ("SelectKeys", "keys := [1]", "Composite"),
+        (
+            "SelectKeys",
+            "keys := [{'Label':'a','Wrong':1}]",
+            "Missing primary-key",
+        ),
+    ] {
+        let err = conn
+            .prepare(&vtab_scan_sql_with(table, args))
+            .expect_err("invalid selector accepted")
+            .to_string();
+        assert!(err.contains(error), "{args}: {err}");
+    }
+}
+
+#[test]
+fn postgres_primary_key_selection() {
+    let conn = create_pg_duckdb_connection();
+    let sql = pg_vtab_scan_sql_with(
+        "public.users",
+        "keys := [2], rpc_attempt_timeout_ms := 5000",
+    );
+    let name: String = conn
+        .query_row(&format!("SELECT name FROM ({sql})"), [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(name, "Bob");
 }
 
 #[test]
@@ -2352,6 +2482,77 @@ fn test_copy_to_basic() {
 }
 
 #[test]
+fn copy_threaded_input_reports_only_confirmed_rows() {
+    use duckdb_neo::Parameters;
+    let db = get_gsql_db();
+    let native = open_native_connection();
+    native
+        .query("SET threads=8", Parameters::None)
+        .unwrap()
+        .drain()
+        .unwrap();
+    let sql = format!(
+        "COPY (SELECT 700000+i AS Id, 'batch' AS Name, i::DOUBLE AS Value FROM range(4111) r(i)) TO 'CopyTarget' (FORMAT spanner, RETURN_STATS, database_path '{}', endpoint '{}', mutation_batch_size 257, write_timeout_ms 120000)",
+        db.database_path(),
+        db.emulator_host()
+    );
+    let mut result = native.query(&sql, Parameters::None).unwrap();
+    let chunk = result.next_chunk().unwrap().unwrap();
+    assert_eq!(
+        chunk
+            .get_vector_at::<u64>(1)
+            .unwrap()
+            .reader()
+            .unwrap()
+            .get(0)
+            .unwrap(),
+        Some(&4111)
+    );
+    assert!(result.next_chunk().unwrap().is_none());
+    let conn = create_duckdb_connection_with_copy();
+    let sql = vtab_query_sql(
+        "SELECT COUNT(*) FROM CopyTarget WHERE Id BETWEEN 700000 AND 704110 AND Name = ''batch''",
+    );
+    let rows: i64 = conn.query_row(&sql, [], |r| r.get(0)).unwrap();
+    assert_eq!(rows, 4111);
+}
+
+#[test]
+fn copy_return_stats_counts_committed_mutations() {
+    let conn = create_duckdb_connection_with_copy();
+    let db = get_gsql_db();
+    use duckdb_neo::Parameters;
+    let native = open_native_connection();
+    for count in [0, 3, 3] {
+        let sql = format!(
+            "COPY (SELECT 9810+i AS Id, 'row' AS Name, i::DOUBLE AS Value
+            FROM range({count}) r(i)) TO 'CopyTarget' (FORMAT spanner, RETURN_STATS,
+            database_path '{}', endpoint '{}', mutation_batch_size 1)",
+            db.database_path(),
+            db.emulator_host()
+        );
+        // The bundled classic client's Arrow bridge cannot decode the VARIANT
+        // stats column. Read the two native UBIGINT vectors from the actual COPY.
+        let mut result = native.query(&sql, Parameters::None).unwrap();
+        let chunk = result.next_chunk().unwrap().unwrap();
+        assert_eq!(chunk.row_count().unwrap(), 1);
+        let counts = chunk.get_vector_at::<u64>(1).unwrap().reader().unwrap();
+        let sizes = chunk.get_vector_at::<u64>(2).unwrap().reader().unwrap();
+        assert_eq!(counts.get(0).unwrap(), Some(&count));
+        assert_eq!(sizes.get(0).unwrap(), Some(&0));
+        assert!(result.next_chunk().unwrap().is_none());
+    }
+    let rows: i64 = conn
+        .query_row(
+            &vtab_query_sql("SELECT COUNT(*) FROM CopyTarget WHERE Id BETWEEN 9810 AND 9812"),
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(rows, 3);
+}
+
+#[test]
 fn test_copy_reports_partial_progress_after_later_batch_failure() {
     let conn = create_duckdb_connection_with_copy();
     let db = get_gsql_db();
@@ -2360,7 +2561,7 @@ fn test_copy_reports_partial_progress_after_later_batch_failure() {
         "COPY (SELECT CAST(Id AS BIGINT) AS Id, Name, CAST(Value AS DOUBLE) AS Value \
          FROM (VALUES (9800, 'first', 1.0), (9800, 'duplicate', 2.0)) AS t(Id, Name, Value)) \
          TO 'CopyTarget' (FORMAT spanner, database_path '{}', endpoint '{}', \
-         mode 'insert', mutation_batch_size 1)",
+         mode 'insert', mutation_batch_size 1, RETURN_STATS)",
         db.database_path(),
         db.emulator_host()
     );
@@ -2700,6 +2901,110 @@ fn test_copy_to_generated_column_count_mismatch() {
 // ═══════════════════════════════════════════════════════════════════════════
 
 /// PG DDL test — uses its own isolated database.
+#[test]
+fn emulator_pg_vector_index_ddl() {
+    let db = get_pg_ddl_db();
+    let conn = create_pg_duckdb_connection();
+    for ddl in [
+        "CREATE TABLE vector_items (id bigint PRIMARY KEY, emb real[] vector length 2)",
+        "CREATE INDEX vector_items_ann ON vector_items USING ScaNN (emb) WITH (num_leaves=1, tree_depth=2, distance_type='euclidean') WHERE emb IS NOT NULL",
+        "DROP INDEX vector_items_ann",
+    ] {
+        let done: bool = conn
+            .query_row(&make_ddl_sql(db, ddl), [], |row| row.get(1))
+            .unwrap();
+        assert!(done, "{ddl}");
+    }
+}
+
+#[test]
+fn emulator_subfield_updates_round_trip() {
+    for pg in [false, true] {
+        let (db, ddl, insert, update, select) = if pg {
+            (
+                get_pg_ddl_db(),
+                "CREATE TABLE json_patch (id bigint PRIMARY KEY, val jsonb)",
+                r#"INSERT INTO json_patch VALUES (1,'{"a":1,"b":[0,9]}'::jsonb)"#,
+                "UPDATE json_patch SET val['a']='2'::jsonb, val['b'][0]='100'::jsonb WHERE id=1",
+                "SELECT val::text FROM json_patch WHERE id=1",
+            )
+        } else {
+            (
+                get_gsql_ddl_db(),
+                "CREATE TABLE json_patch (id INT64 NOT NULL, val JSON) PRIMARY KEY (id)",
+                r#"INSERT INTO json_patch (id,val) VALUES (1, JSON '{"a":1,"b":[0,9]}')"#,
+                r#"UPDATE json_patch SET val.a=2, val["b"][0]=100 WHERE id=1"#,
+                "SELECT TO_JSON_STRING(val) FROM json_patch WHERE id=1",
+            )
+        };
+        let conn = open_extension_connection();
+        let done: bool = conn
+            .query_row(&make_ddl_sql(db, ddl), [], |r| r.get(1))
+            .unwrap();
+        assert!(done);
+        // Use the SDK for DML. The extension's query surface is read-only.
+        test_runtime().block_on(async {
+            let client = database_client_for(db).await;
+            client
+                .read_write_transaction()
+                .build()
+                .run(async |tx| {
+                    tx.execute_update(insert).await?;
+                    tx.execute_update(update).await?;
+                    Ok(())
+                })
+                .await
+                .unwrap();
+        });
+        let result: String = conn
+            .query_row(&make_query_sql(db, select), [], |row| row.get(0))
+            .unwrap();
+        let json: serde_json::Value = serde_json::from_str(&result).unwrap();
+        assert_eq!(json, serde_json::json!({"a":2,"b":[100,9]}));
+    }
+}
+
+#[test]
+fn emulator_composite_predicates_and_plan() {
+    let db = get_gsql_ddl_db();
+    let conn = open_extension_connection();
+    let ddl = "CREATE TABLE dual_keys (tenant INT64 NOT NULL, item INT64 NOT NULL) PRIMARY KEY (tenant,item)";
+    let done: bool = conn
+        .query_row(&make_ddl_sql(db, ddl), [], |r| r.get(1))
+        .unwrap();
+    assert!(done);
+    let opts = format!(
+        "database_path := '{}',endpoint := '{}'",
+        db.database_path(),
+        db.emulator_host()
+    );
+    test_runtime().block_on(async {
+        let client = database_client_for(db).await;
+        client
+            .read_write_transaction()
+            .build()
+            .run(async |tx| {
+                tx.execute_update(
+                    "INSERT INTO dual_keys (tenant,item) VALUES (1,1),(1,5),(1,8),(2,1),(2,5)",
+                )
+                .await?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+    });
+    for enabled in [true, false] {
+        let sql = format!(
+            "SELECT sum(item)::BIGINT FROM spanner_table_sql('dual_keys',{opts},filter_pushdown:={enabled}) WHERE tenant=1 AND item IN (1,5,10)"
+        );
+        assert_eq!(conn.query_row(&sql, [], |r| r.get::<_, i64>(0)).unwrap(), 6);
+    }
+    let sql = format!(
+        "SELECT plan_available=(plan_json IS NOT NULL) AND plan_available=(node_count IS NOT NULL) FROM spanner_query_plan('SELECT item FROM dual_keys',{opts})"
+    );
+    assert!(conn.query_row(&sql, [], |r| r.get::<_, bool>(0)).unwrap());
+}
+
 #[test]
 fn test_pg_ddl_operations() {
     let db = get_pg_ddl_db();

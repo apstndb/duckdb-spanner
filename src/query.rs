@@ -5,7 +5,6 @@ use crate::duck::{BindInfo, InitInfo, TableFunctionInfo, VTab};
 use crate::duck::{DataChunkHandle, LogicalTypeHandle, LogicalTypeId};
 use google_cloud_spanner::client::DatabaseClient;
 use google_cloud_spanner::model::PartitionOptions;
-use google_cloud_spanner::model::request_options::Priority;
 use google_cloud_spanner::result::Row;
 use google_cloud_spanner::statement::Statement;
 use tokio::sync::mpsc;
@@ -18,18 +17,19 @@ use crate::{client, convert, runtime, schema, streaming, types, vector_size, vta
 
 pub struct QueryBindData {
     profile: ConnectionProfile,
-    sql: String,
+    statement: Statement,
+    rpc_timeout: Option<std::time::Duration>,
     parallelism_mode: crate::bind_utils::ParallelismMode,
     use_data_boost: bool,
     max_parallelism: Option<i64>,
     timestamp_bound: Option<crate::bind_utils::TimestampBoundConfig>,
-    priority: Option<Priority>,
-    params_json: Option<String>,
+
     stream_timeout_policy: streaming::StreamTimeoutPolicy,
     columns: Vec<ColumnInfo>,
 }
 
 pub struct QueryInitData {
+    progress: Arc<crate::duck::ScanProgress>,
     streaming: streaming::StreamingState<Row>,
     projected_columns: Vec<usize>,
 }
@@ -71,19 +71,20 @@ impl VTab for SpannerQueryVTab {
 
             // Discover output schema
             let schema_profile = profile.clone();
-            let schema_sql = sql.clone();
-            let schema_params_json = params_json.clone();
+            let rpc_timeout = crate::config::rpc_attempt_timeout(bind)?;
+            let statement = crate::params::create_statement_with_options(
+                &sql,
+                params_json.as_deref(),
+                priority,
+                rpc_timeout,
+            )?;
+            let plan = statement.clone();
             let columns = runtime::run_bounded(
                 "Spanner query schema discovery",
                 runtime::METADATA_DISCOVERY_TIMEOUT,
                 async move {
                     let client = client::get_or_create_client(&schema_profile).await?;
-                    schema::discover_query_schema(
-                        &client,
-                        &schema_sql,
-                        schema_params_json.as_deref(),
-                    )
-                    .await
+                    schema::discover_query_schema(&client, plan).await
                 },
             )??;
 
@@ -105,13 +106,13 @@ impl VTab for SpannerQueryVTab {
 
             Ok(QueryBindData {
                 profile,
-                sql,
+                statement,
+                rpc_timeout,
                 parallelism_mode,
                 use_data_boost,
                 max_parallelism,
                 timestamp_bound,
-                priority,
-                params_json,
+
                 stream_timeout_policy,
                 columns,
             })
@@ -137,15 +138,19 @@ impl VTab for SpannerQueryVTab {
 
             // Clone bind data fields for the spawned task ('static requirement)
             let profile = bind_data.profile.clone();
-            let sql = bind_data.sql.clone();
-            let params_json = bind_data.params_json.clone();
+            let statement = bind_data.statement.clone();
+            let rpc_timeout = bind_data.rpc_timeout;
             let parallelism_mode = bind_data.parallelism_mode;
             let use_data_boost = bind_data.use_data_boost;
             let max_parallelism = bind_data.max_parallelism;
             let timestamp_bound = bind_data.timestamp_bound.clone();
-            let priority = bind_data.priority.clone();
             let stream_timeout_policy = bind_data.stream_timeout_policy;
 
+            let progress = init
+                .progress
+                .ok_or("missing Spanner scan progress")?
+                .clone();
+            let worker_progress = progress.clone();
             let streaming = streaming::StreamingState::spawn(
                 vector_size,
                 stream_timeout_policy,
@@ -157,18 +162,15 @@ impl VTab for SpannerQueryVTab {
                     };
 
                     if parallelism_mode.uses_partitioned_api() {
-                        let stmt = crate::params::create_statement_with_priority(
-                            &sql,
-                            params_json.as_deref(),
-                            priority.clone(),
-                        )?;
                         match stream_partitioned_query(
                             &client,
                             &tx,
-                            stmt,
+                            statement.clone(),
+                            rpc_timeout,
                             timestamp_bound.as_ref(),
                             use_data_boost,
                             max_parallelism,
+                            worker_progress.clone(),
                             rows_delivered.clone(),
                             cancellation.clone(),
                         )
@@ -190,22 +192,25 @@ impl VTab for SpannerQueryVTab {
                         }
                     }
 
+                    worker_progress.begin(0);
                     if cancellation.is_cancelled() {
                         return Ok(());
                     }
-                    let stmt = crate::params::create_statement_with_priority(
-                        &sql,
-                        params_json.as_deref(),
-                        priority.clone(),
-                    )?;
-                    stream_single_query(&client, &tx, stmt, timestamp_bound.as_ref(), &cancellation)
-                        .await
+                    stream_single_query(
+                        &client,
+                        &tx,
+                        statement,
+                        timestamp_bound.as_ref(),
+                        &cancellation,
+                    )
+                    .await
                 },
             )?;
 
             init.set_max_threads(1);
 
             Ok(QueryInitData {
+                progress,
                 streaming,
                 projected_columns,
             })
@@ -224,6 +229,7 @@ impl VTab for SpannerQueryVTab {
                 Some(batch) => batch,
                 None => {
                     output.set_len(0)?;
+                    init_data.progress.finish();
                     return Ok(());
                 }
             };
@@ -307,6 +313,10 @@ impl VTab for SpannerQueryVTab {
                 LogicalTypeHandle::from(LogicalTypeId::Varchar),
             ),
             (
+                "rpc_attempt_timeout_ms".to_string(),
+                LogicalTypeHandle::from(LogicalTypeId::Bigint),
+            ),
+            (
                 "priority".to_string(),
                 LogicalTypeHandle::from(LogicalTypeId::Varchar),
             ),
@@ -317,12 +327,15 @@ impl VTab for SpannerQueryVTab {
         ])
     }
 
+    fn reports_progress() -> bool {
+        true
+    }
     fn supports_pushdown() -> bool {
         true
     }
 }
 
-fn write_projected_rows<R: convert::ConversionRow>(
+pub(crate) fn write_projected_rows<R: convert::ConversionRow>(
     output: &mut DataChunkHandle,
     rows: &[R],
     all_columns: &[ColumnInfo],
@@ -369,9 +382,11 @@ async fn stream_partitioned_query(
     client: &DatabaseClient,
     tx: &mpsc::Sender<Result<Row, SpannerError>>,
     stmt: Statement,
+    rpc_timeout: Option<std::time::Duration>,
     timestamp_bound: Option<&crate::bind_utils::TimestampBoundConfig>,
     data_boost_enabled: bool,
     max_parallelism: Option<i64>,
+    progress: Arc<crate::duck::ScanProgress>,
     rows_delivered: Arc<AtomicBool>,
     cancellation: CancellationToken,
 ) -> Result<(), SpannerError> {
@@ -398,6 +413,7 @@ async fn stream_partitioned_query(
     // Partitions embed the transaction selector, so any session can execute them
     // against the same consistent snapshot. `max_parallelism` is both the
     // partition-count hint above and a local worker cap.
+    progress.begin(partitions.len());
     let permits = runtime::partition_worker_limit(partitions.len(), max_parallelism);
     let tx = tx.clone();
     let client = client.clone();
@@ -408,9 +424,13 @@ async fn stream_partitioned_query(
         move |partition, cancellation| {
             let tx = tx.clone();
             let client = client.clone();
+            let progress = progress.clone();
             let rows_delivered = rows_delivered.clone();
             async move {
-                let partition = partition.set_data_boost(data_boost_enabled);
+                let mut partition = partition.set_data_boost(data_boost_enabled);
+                if let Some(timeout) = rpc_timeout {
+                    partition = partition.with_attempt_timeout(timeout);
+                }
                 let Some(iter) =
                     runtime::await_or_cancel(&cancellation, partition.execute(&client)).await
                 else {
@@ -430,6 +450,7 @@ async fn stream_partitioned_query(
                     }
                     rows_delivered.store(true, Ordering::SeqCst);
                 }
+                progress.complete_partition();
                 Ok::<(), SpannerError>(())
             }
         },
@@ -446,12 +467,42 @@ async fn stream_partitioned_query(
     // and await every remaining partition task before this producer completes.
 }
 
-async fn stream_single_query(
+pub(crate) async fn stream_single_query(
     client: &DatabaseClient,
     tx: &mpsc::Sender<Result<Row, SpannerError>>,
     stmt: Statement,
     timestamp_bound: Option<&crate::bind_utils::TimestampBoundConfig>,
     cancellation: &CancellationToken,
+) -> Result<(), SpannerError> {
+    stream_single_query_inner(client, tx, stmt, timestamp_bound, cancellation, None).await
+}
+
+pub(crate) async fn stream_single_query_with_schema(
+    client: &DatabaseClient,
+    tx: &mpsc::Sender<Result<Row, SpannerError>>,
+    stmt: Statement,
+    timestamp_bound: Option<&crate::bind_utils::TimestampBoundConfig>,
+    cancellation: &CancellationToken,
+    expected_schema: &[ColumnInfo],
+) -> Result<(), SpannerError> {
+    stream_single_query_inner(
+        client,
+        tx,
+        stmt,
+        timestamp_bound,
+        cancellation,
+        Some(expected_schema),
+    )
+    .await
+}
+
+async fn stream_single_query_inner(
+    client: &DatabaseClient,
+    tx: &mpsc::Sender<Result<Row, SpannerError>>,
+    stmt: Statement,
+    timestamp_bound: Option<&crate::bind_utils::TimestampBoundConfig>,
+    cancellation: &CancellationToken,
+    expected_schema: Option<&[ColumnInfo]>,
 ) -> Result<(), SpannerError> {
     let mut builder = client.single_use();
     if let Some(tb) = timestamp_bound {
@@ -466,12 +517,25 @@ async fn stream_single_query(
         return Ok(());
     };
     let mut iter = iter?;
+    let mut schema_checked = false;
 
     loop {
         let Some(next) = runtime::await_or_cancel(cancellation, iter.next()).await else {
             return Ok(());
         };
-        let Some(row) = next.transpose()? else {
+        let row = next.transpose()?;
+        if !schema_checked && let Some(expected) = expected_schema {
+            // SDK 0.35 has metadata for every successfully opened result set.
+            // Validate before sending any row or declaring an empty result successful.
+            let metadata = iter.metadata();
+            schema::validate_sql_table_result_schema(
+                expected,
+                metadata.column_names(),
+                metadata.column_types(),
+            )?;
+            schema_checked = true;
+        }
+        let Some(row) = row else {
             break;
         };
         if !runtime::send_or_cancel(cancellation, tx, Ok(row)).await {
