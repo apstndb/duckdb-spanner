@@ -128,16 +128,24 @@ pub fn validate_parallelism_options(
     Ok(())
 }
 
-/// Reject tags the service would silently truncate or normalize. Never echo
-/// arbitrary tag contents in an error.
+/// Reject overlong or non-printable tags without echoing their contents.
+/// Keep valid bytes unchanged even when the service normalizes a leading '_'.
 pub(crate) fn request_tag(bind: &BindInfo) -> Result<Option<String>, Box<dyn std::error::Error>> {
-    let tag = get_named_string(bind, "request_tag");
+    Ok(validate_tag(
+        "request_tag",
+        get_named_string(bind, "request_tag"),
+    )?)
+}
+
+pub(crate) fn validate_tag(name: &str, tag: Option<String>) -> Result<Option<String>, String> {
     if let Some(s) = &tag
         && (s.len() > 50 || !s.bytes().all(|b| (0x20..=0x7e).contains(&b)))
     {
-        return Err("request_tag requires at most 50 printable ASCII characters".into());
+        return Err(format!(
+            "{name} requires at most 50 printable ASCII characters"
+        ));
     }
-    Ok(tag)
+    Ok(tag.filter(|s| !s.is_empty()))
 }
 
 /// Parse a priority string ("low", "medium", "high") into a Spanner Priority enum.

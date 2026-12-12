@@ -1,0 +1,101 @@
+# name: test/sql/spanner_copy_from.test
+# description: Bind COPY FROM by name and preserve the destination on failure
+# group: [spanner]
+
+require spanner
+
+require-env SPANNER_EMULATOR_HOST
+
+statement ok
+SET spanner_database_path = 'projects/test-project/instances/test-instance/databases/test-db';
+
+statement ok
+SET spanner_endpoint = '${SPANNER_EMULATOR_HOST}';
+
+statement ok
+SET threads = 8;
+
+statement ok
+CREATE TABLE import_dst(StringCol VARCHAR, id BIGINT, Extra BIGINT DEFAULT 42);
+
+statement ok
+COPY import_dst(id, StringCol) FROM 'ScalarTypes' (FORMAT spanner, request_tag 'op=import');
+
+query ITI
+SELECT id, StringCol, Extra FROM import_dst ORDER BY id;
+----
+1	hello	42
+2	world	42
+3	NULL	42
+
+statement ok
+CREATE TABLE import_array AS FROM spanner_scan('ArrayTypes') LIMIT 0;
+
+statement ok
+COPY import_array FROM 'ArrayTypes' (FORMAT spanner);
+
+query I
+SELECT count(*) FROM ((FROM import_array EXCEPT ALL FROM spanner_scan('ArrayTypes')) UNION ALL (FROM spanner_scan('ArrayTypes') EXCEPT ALL FROM import_array)) t;
+----
+0
+
+statement ok
+CREATE TABLE import_empty AS FROM spanner_scan('EmptyTable') LIMIT 0;
+
+statement ok
+COPY import_empty FROM 'EmptyTable' (FORMAT spanner);
+
+query I
+SELECT count(*) FROM import_empty;
+----
+0
+
+statement ok
+CREATE TABLE import_wrong(Id INTEGER);
+
+statement error
+COPY import_wrong FROM 'ScalarTypes' (FORMAT spanner);
+----
+requires BIGINT
+
+statement error
+COPY import_dst FROM 'ScalarTypes' (FORMAT spanner);
+----
+Missing Spanner source column Extra
+
+statement error
+COPY import_dst(id) FROM 'ScalarTypes' (FORMAT spanner, mode 'insert');
+----
+Unsupported COPY FROM option
+
+statement ok
+CREATE TABLE import_required(Id BIGINT, Val VARCHAR NOT NULL);
+
+statement error
+COPY import_required FROM 'NullableTypes' (FORMAT spanner);
+----
+NOT NULL
+
+query I
+SELECT count(*) FROM import_required;
+----
+0
+
+statement ok
+BEGIN TRANSACTION;
+
+statement ok
+COPY import_dst(id) FROM 'ScalarTypes' (FORMAT spanner, dialect 'googlesql');
+
+query I
+SELECT count(*) FROM import_dst;
+----
+6
+
+statement ok
+ROLLBACK;
+
+query I
+SELECT count(*) FROM import_dst;
+----
+3

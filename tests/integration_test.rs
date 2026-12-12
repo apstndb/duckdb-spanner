@@ -3064,12 +3064,61 @@ fn test_pg_ddl_operations() {
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
-// PostgreSQL dialect — COPY TO tests
+// PostgreSQL dialect — COPY tests
 // ═══════════════════════════════════════════════════════════════════════════
 
 fn create_pg_duckdb_connection_with_copy() -> ExtensionTestConnection {
     let _ = get_pg_copy_db();
     open_extension_connection()
+}
+
+#[test]
+fn copy_from_pg_supports_projection_defaults_nulls_and_public_schema() {
+    let conn = open_extension_connection();
+    let db = get_pg_db();
+    conn.execute_batch(&format!(
+        "SET spanner_database_path='{}'; SET spanner_endpoint='{}';
+         CREATE TABLE people(id BIGINT, age BIGINT DEFAULT 42, name VARCHAR);
+         COPY people(name, id) FROM 'public.users' (FORMAT spanner, dialect 'postgresql');
+         CREATE TABLE detected(name VARCHAR, age BIGINT, id BIGINT);
+         COPY detected FROM 'users' (FORMAT spanner)",
+        db.database_path(),
+        db.emulator_host()
+    ))
+    .unwrap();
+    assert_eq!(
+        conn.query_row(
+            "SELECT count(*) FROM people WHERE age=42 AND
+        ((name='Alice' AND id=1) OR (name='Bob' AND id=2) OR (name='Charlie' AND id=3))",
+            [],
+            |r| r.get::<_, i64>(0)
+        )
+        .unwrap(),
+        3
+    );
+    assert_eq!(
+        conn.query_row(
+            "SELECT count(*) FROM detected WHERE
+        (name='Alice' AND id=1 AND age=30) OR (name='Bob' AND id=2 AND age=25) OR
+        (name='Charlie' AND id=3 AND age IS NULL)",
+            [],
+            |r| r.get::<_, i64>(0)
+        )
+        .unwrap(),
+        3
+    );
+    assert_eq!(
+        conn.query_row(
+            "SELECT count(*) FROM (
+        (FROM detected EXCEPT ALL SELECT name, age, id FROM spanner_scan('users'))
+        UNION ALL (SELECT name, age, id FROM spanner_scan('users') EXCEPT ALL FROM detected)
+    ) d",
+            [],
+            |r| r.get::<_, i64>(0)
+        )
+        .unwrap(),
+        0
+    );
 }
 
 #[test]

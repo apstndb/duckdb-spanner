@@ -86,6 +86,13 @@ impl Settings {
             rpc_timeout_ms,
         })
     }
+    pub(crate) fn scan_limits(&self) -> Result<(StreamTimeoutPolicy, Option<std::time::Duration>)> {
+        Ok((
+            StreamTimeoutPolicy::from_seconds(self.timeout)
+                .map_err(duckdb_neo::Error::invalid_input)?,
+            checked_rpc_timeout(self.rpc_timeout_ms)?,
+        ))
+    }
     pub(crate) fn string(&self, name: &str) -> Option<String> {
         self.strings.get(name).cloned()
     }
@@ -143,6 +150,10 @@ pub fn get_config_string(bind: &BindInfo, name: &str) -> Option<String> {
 pub(crate) fn rpc_attempt_timeout(bind: &BindInfo) -> Result<Option<std::time::Duration>> {
     let ms = crate::bind_utils::get_named_int64(bind, "rpc_attempt_timeout_ms")
         .unwrap_or(bind.settings.rpc_timeout_ms);
+    checked_rpc_timeout(ms)
+}
+
+fn checked_rpc_timeout(ms: i64) -> Result<Option<std::time::Duration>> {
     match ms {
         0 => Ok(None),
         1..=MAX_RPC_TIMEOUT_MS => Ok(Some(std::time::Duration::from_millis(ms as u64))),

@@ -503,7 +503,7 @@ async fn stream_partitioned_read(
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn stream_single_read(
+pub(crate) async fn stream_single_read(
     client: &DatabaseClient,
     tx: &mpsc::Sender<Result<Row, SpannerError>>,
     read: ReadRequest,
@@ -535,7 +535,7 @@ fn should_fallback_after_partition_error(
     !cancellation.is_cancelled() && parallelism_mode.allows_fallback(rows_delivered)
 }
 
-fn build_read_request(
+pub(crate) fn build_read_request(
     table: &str,
     column_names: &[&str],
     index: &str,
@@ -578,7 +578,7 @@ fn scan_column(columns: &[ColumnInfo], idx: usize) -> Result<&ColumnInfo, Spanne
 ///
 /// Spanner Read API returns columns in the order we requested (matching projected_columns order).
 /// DuckDB output vectors are indexed by the projected column index.
-fn write_projected_rows<R: convert::ConversionRow>(
+pub(crate) fn write_projected_rows<R: convert::ConversionRow>(
     output: &mut DataChunkHandle,
     rows: &[R],
     all_columns: &[ColumnInfo],
