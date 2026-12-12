@@ -109,6 +109,21 @@ impl Fixture {
                         &[("OPTION_VALUE", Str)],
                         vec![vec![string("GOOGLE_STANDARD_SQL")]],
                     )
+                } else if req.sql.contains("INFORMATION_SCHEMA.TABLES") {
+                    response(
+                        &[
+                            ("TABLE_SCHEMA", Str),
+                            ("TABLE_NAME", Str),
+                            ("TABLE_TYPE", Str),
+                            ("PARENT_TABLE_NAME", Str),
+                        ],
+                        vec![vec![
+                            string(""),
+                            string("Probe"),
+                            string("BASE TABLE"),
+                            null(),
+                        ]],
+                    )
                 } else if metadata {
                     response(
                         &[
@@ -953,4 +968,54 @@ fn sql_table_emulator_multivector_quoted_columns_prepared_and_pg_rejection() {
         ))
         .unwrap_err();
     assert!(error.to_string().contains("only GoogleSQL"), "{error}");
+}
+
+#[test]
+fn table_listing_tags_only_the_catalog_query() {
+    let fixture = Fixture::new();
+    let conn = fixture.connection();
+    for (args, expected) in [
+        (
+            "request_tag:='list',table_name:='Probe',database_role:='reader'",
+            "list",
+        ),
+        (
+            "request_tag:='pg',dialect:='postgresql',schema:='public'",
+            "pg",
+        ),
+        ("request_tag:='_op=list'", "_op=list"),
+        ("request_tag:=''", ""),
+        ("request_tag:=NULL", ""),
+        ("", ""),
+    ] {
+        let sql = format!("SELECT count(*) FROM spanner_tables({args})");
+        assert_eq!(count(&conn, &sql), 1);
+        let requests = std::mem::take(&mut *fixture.records.lock().unwrap());
+        let mut listings = 0;
+        for req in requests {
+            let tag = req.request_options.unwrap_or_default().request_tag;
+            if req.sql.contains("INFORMATION_SCHEMA.TABLES") {
+                listings += 1;
+                assert_eq!(tag, expected);
+                if expected == "list" {
+                    assert!(req.session.ends_with("/test-reader"));
+                    assert!(req.sql.contains("TABLE_NAME = @table_name"));
+                } else if expected == "pg" {
+                    assert!(req.sql.contains("TABLE_SCHEMA = $2"));
+                }
+            } else {
+                assert!(tag.is_empty());
+            }
+        }
+        assert_eq!(listings, 1);
+    }
+    let error = conn
+        .execute_batch("FROM spanner_tables(request_tag:='bad\nsecret')")
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("request_tag") && !error.contains("secret"),
+        "{error}"
+    );
+    assert!(fixture.records.lock().unwrap().is_empty());
 }

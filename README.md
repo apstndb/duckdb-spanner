@@ -527,6 +527,8 @@ Lists Spanner base tables from `INFORMATION_SCHEMA.TABLES`. Each row contains
 is `NULL` for non-interleaved tables and views. The zero-argument form preserves
 the base-table-only result set. Use `table_type := 'VIEW'` to list views.
 It accepts the same database identification parameters and config defaults as `spanner_query` and `spanner_scan`.
+The optional `request_tag` applies only to the catalog query. Dialect
+discovery runs without a tag.
 
 ```sql
 SELECT * FROM spanner_tables();
@@ -535,7 +537,8 @@ SELECT * FROM spanner_tables();
 SELECT * FROM spanner_tables(
     table_type := 'VIEW',
     schema := 'public',
-    table_name := 'active_users'
+    table_name := 'active_users',
+    request_tag := 'app=catalog,op=list'
 );
 
 -- Override automatic discovery for an older or custom endpoint.
@@ -640,9 +643,10 @@ an active role. Database clients and dialect discovery are cached separately for
 each role. A prepared statement retains the role and tag from binding. Prepare it
 again after changing the setting to use the new role.
 
-Pass `request_tag` on queries, scans, VARIANT wrappers, query plans and SQL
-tables. Use up to 50 printable ASCII characters. NULL and empty tags are
-omitted. Keep personal data and secrets out of tags. Query PLAN and execution,
+Pass `request_tag` on queries, scans, VARIANT wrappers, query plans,
+`spanner_table_sql` and `spanner_tables`. Use up to 50 printable ASCII
+characters. NULL and empty tags are omitted. Keep personal data and
+secrets out of tags. Query planning and execution,
 including partition execution and serial fallback, carry the tag. Internal
 table schema lookups, partition creation and COPY do not use it.
 

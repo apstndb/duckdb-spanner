@@ -61,6 +61,7 @@ impl VTab for SpannerTablesVTab {
                 .map(|value| schema::parse_dialect(&value))
                 .transpose()?
                 .unwrap_or(DatabaseDialect::Unspecified);
+            let request_tag = crate::bind_utils::request_tag(bind)?;
             let filters = TableFilters {
                 // Preserve the original zero-argument behavior; callers opt into
                 // views (or other INFORMATION_SCHEMA table types) explicitly.
@@ -76,7 +77,7 @@ impl VTab for SpannerTablesVTab {
                 runtime::METADATA_DISCOVERY_TIMEOUT,
                 async move {
                     let client = client::get_or_create_client(&profile).await?;
-                    list_tables(&client, &profile, dialect, &filters).await
+                    list_tables(&client, &profile, dialect, &filters, request_tag.as_deref()).await
                 },
             )??;
 
@@ -127,6 +128,7 @@ impl VTab for SpannerTablesVTab {
 
     fn named_parameters() -> Option<Vec<(String, LogicalTypeHandle)>> {
         Some(vec![
+            ("request_tag".into(), LogicalTypeId::Varchar.into()),
             ("database_role".into(), LogicalTypeId::Varchar.into()),
             (
                 "database_path".to_string(),
@@ -177,11 +179,12 @@ async fn list_tables(
     profile: &crate::connection::ConnectionProfile,
     dialect: DatabaseDialect,
     filters: &TableFilters,
+    request_tag: Option<&str>,
 ) -> Result<Vec<TableRow>, SpannerError> {
     let tx = client.single_use().build();
     let dialect =
         schema::resolve_dialect(dialect, || schema::detect_dialect(client, profile)).await?;
-    let stmt = build_tables_query(dialect, filters);
+    let stmt = build_tables_query(dialect, filters, request_tag);
     let mut iter = tx.execute_query(stmt).await?;
 
     let mut rows = Vec::new();
@@ -202,7 +205,11 @@ async fn list_tables(
 /// (`p1`, `p2`, ...), whereas GoogleSQL uses named `@parameter` placeholders.
 /// Every supplied filter stays in the Spanner query so metadata is filtered
 /// server-side before rows are materialized in DuckDB.
-fn build_tables_query(dialect: DatabaseDialect, filters: &TableFilters) -> Statement {
+fn build_tables_query(
+    dialect: DatabaseDialect,
+    filters: &TableFilters,
+    request_tag: Option<&str>,
+) -> Statement {
     let mut predicates = Vec::new();
     let mut builder;
 
@@ -261,5 +268,8 @@ fn build_tables_query(dialect: DatabaseDialect, filters: &TableFilters) -> State
         }
     }
 
+    if let Some(tag) = request_tag {
+        builder = builder.set_request_tag(tag);
+    }
     builder.build()
 }
