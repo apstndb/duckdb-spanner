@@ -2492,7 +2492,7 @@ fn copy_threaded_input_reports_only_confirmed_rows() {
         .drain()
         .unwrap();
     let sql = format!(
-        "COPY (SELECT 700000+i AS Id, 'batch' AS Name, i::DOUBLE AS Value FROM range(4111) r(i)) TO 'CopyTarget' (FORMAT spanner, RETURN_STATS, database_path '{}', endpoint '{}', mutation_batch_size 257, write_timeout_ms 120000)",
+        "COPY (SELECT 700000+i AS Id, 'batch' AS Name, i::DOUBLE AS Value FROM range(4111) r(i)) TO 'CopyTarget' (FORMAT spanner, RETURN_STATS, database_path '{}', endpoint '{}', mutation_batch_size 257, write_timeout_ms 120000, transaction_tag 'app=threads', commit_priority 'medium', commit_stats true)",
         db.database_path(),
         db.emulator_host()
     );
@@ -2523,10 +2523,18 @@ fn copy_return_stats_counts_committed_mutations() {
     let db = get_gsql_db();
     use duckdb_neo::Parameters;
     let native = open_native_connection();
-    for count in [0, 3, 3] {
+    for (count, options) in [
+        (0, ", commit_stats true"),
+        (3, ""),
+        (
+            3,
+            ", commit_stats true, commit_priority 'high', transaction_tag 'upserts'",
+        ),
+        (3, ", commit_stats false, transaction_tag ''"),
+    ] {
         let sql = format!(
             "COPY (SELECT 9810+i AS Id, 'row' AS Name, i::DOUBLE AS Value
-            FROM range({count}) r(i)) TO 'CopyTarget' (FORMAT spanner, RETURN_STATS,
+            FROM range({count}) r(i)) TO 'CopyTarget' (FORMAT spanner, RETURN_STATS{options},
             database_path '{}', endpoint '{}', mutation_batch_size 1)",
             db.database_path(),
             db.emulator_host()

@@ -792,6 +792,9 @@ Options:
 | `endpoint_mode` | VARCHAR | (config) | `default`, `emulator`, `custom`, or `omni` |
 | `dialect` | VARCHAR | (auto-detected) | Database dialect: `'googlesql'` or `'postgresql'`; bypasses metadata discovery |
 | `mode` | VARCHAR | `insert_or_update` | Mutation mode: `insert`, `update`, `insert_or_update`, or `replace` |
+| `transaction_tag` | VARCHAR | (none) | Tag each write transaction with up to 50 printable ASCII characters |
+| `commit_priority` | VARCHAR | (service default) | Priority for the write transaction (`low`, `medium` or `high`) |
+| `commit_stats` | BOOLEAN | `false` | Request a server mutation count and include it in the COPY diagnostic |
 | `write_timeout_ms` | VARCHAR | `0` | Shared writing deadline in milliseconds (0 disables it, maximum 31536000000) |
 | `mutation_batch_size` | VARCHAR | `1000` | Maximum rows per Spanner commit (1 to 80,000) |
 | `columns` | VARCHAR[] | (none) | Target Spanner column names in source-column order |
@@ -814,10 +817,25 @@ the interrupt. Check the target rows before replaying an interrupted COPY.
 Add `RETURN_STATS` to the COPY options to return DuckDB's statistics row.
 Its `count` is the number of input mutations in confirmed commits, including
 repeated upserts. An empty COPY returns zero. DuckDB reports `file_size_bytes`
-as zero for the remote destination. A failed COPY reports partial progress
-through the error.
+as zero for the remote destination.
 
-Flush boundaries may produce commits smaller than the cap. Each batch commits independently; COPY is not atomic across batches. After writing begins, an error reports `rows_written` for confirmed commits and states that earlier batches remain committed. A cancellation or deadline can leave the final batch's write outcome unknown. The default `insert_or_update` mode is idempotent and remains the safest choice when retrying after a partial failure.
+With `commit_stats true`, the extension adds `confirmed_batches` and
+`mutation_count` to the success message on stderr or to a flush error.
+Only acknowledged commits contribute. Writing one row can affect several
+cells and index entries. If any confirmed commit lacks a usable count, the
+total is `unavailable`. The `RETURN_STATS` result stays the same.
+
+The SDK applies `transaction_tag` and `commit_priority` to Begin and Commit
+for every batch, including retries. NULL options use the defaults. An empty
+tag is omitted. Avoid sensitive information in tags. Spanner
+[removes leading underscores](https://docs.cloud.google.com/spanner/docs/reference/rest/v1/RequestOptions)
+from tags, so avoid them to keep labels distinct in statistics.
+
+Each batch commits independently and can be smaller than the cap. A flush
+error reports `rows_written` for confirmed commits. A cancellation or
+deadline can leave the final batch's write outcome unknown. The default
+`insert_or_update` mode is idempotent and remains the safest choice when
+retrying after a partial failure.
 
 Within one batch, the SDK's replay-protected Commit RPC retries transient failures for up to three attempts, with a 30-second retry-policy threshold and a 30-second timeout for each attempt. An explicit Spanner `ABORTED` result retries the whole replay-protected transaction up to five attempts. Its 60-second total-time setting stops scheduling another transaction after the threshold is observed between attempts; it is not a hard wall-clock deadline for an already-running Begin or Commit RPC. When a retry budget is exhausted, or a cancellation, deadline, transport, or service error can leave the result uncertain, COPY reports the batch's write outcome as unknown rather than starting another transaction. The emulator's definitive schema-registration race retains its existing bounded retry and is not reported as ambiguous. Write errors report the attempted batch size, its COPY row range, and the number of rows confirmed before that batch.
 
@@ -846,6 +864,12 @@ These conversions are not delegated to Spanner, and COPY does not implicitly rou
 ```sql
 -- Write query results to a Spanner table
 COPY (SELECT Id, Name, Age FROM source_data) TO 'Users' (FORMAT spanner);
+
+-- Attribute each write transaction and request the server mutation count
+COPY my_table TO 'Users' (
+    FORMAT spanner, transaction_tag 'app=etl,op=sync',
+    commit_priority 'low', commit_stats true, RETURN_STATS
+);
 
 -- Specify mutation mode
 COPY my_table TO 'Users' (FORMAT spanner, mode 'insert');
