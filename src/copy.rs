@@ -136,25 +136,7 @@ impl CopyToFunctionCallbacks for Copy {
             }
             validate_copy_option_names(&opts)?;
             let settings = config::Settings::read(ctx).map_err(|e| e.to_string())?;
-            let cfg = |name: &str| settings.string(name);
-            let path = resolve_copy_database_path(&opts, cfg)?;
-            let endpoint = option_value(&opts, "endpoint")
-                .map(str::to_owned)
-                .or_else(|| cfg("spanner_endpoint"));
-            let mode = option_value(&opts, "endpoint_mode")
-                .map(str::to_owned)
-                .or_else(|| cfg("spanner_endpoint_mode"));
-            let env = std::env::var("SPANNER_EMULATOR_HOST").ok();
-            let profile =
-                ConnectionProfile::resolve(path, endpoint, mode.as_deref(), None, env.as_deref())
-                    .and_then(|p| p.with_database_role(cfg("spanner_database_role")))
-                    .and_then(|p| p.with_tls_settings(cfg))
-                    .map_err(|e| e.to_string())?;
-            let dialect = option_value(&opts, "dialect")
-                .map(schema::parse_dialect)
-                .transpose()
-                .map_err(|e| e.to_string())?
-                .unwrap_or(DatabaseDialect::Unspecified);
+            let (profile, dialect) = resolve_profile(&opts, &settings)?;
             let mode = option_value(&opts, "mode")
                 .map(MutationMode::parse)
                 .transpose()?
@@ -660,6 +642,31 @@ fn validate_batch_size(batch_size: usize) -> Result<(), String> {
         ));
     }
     Ok(())
+}
+
+fn resolve_profile(
+    opts: &HashMap<String, Vec<String>>,
+    settings: &config::Settings,
+) -> Result<(ConnectionProfile, DatabaseDialect), String> {
+    let cfg = |name: &str| settings.string(name);
+    let path = resolve_copy_database_path(opts, cfg)?;
+    let endpoint = option_value(opts, "endpoint")
+        .map(str::to_owned)
+        .or_else(|| cfg("spanner_endpoint"));
+    let mode = option_value(opts, "endpoint_mode")
+        .map(str::to_owned)
+        .or_else(|| cfg("spanner_endpoint_mode"));
+    let env = std::env::var("SPANNER_EMULATOR_HOST").ok();
+    let profile = ConnectionProfile::resolve(path, endpoint, mode.as_deref(), None, env.as_deref())
+        .and_then(|p| p.with_database_role(cfg("spanner_database_role")))
+        .and_then(|p| p.with_tls_settings(cfg))
+        .map_err(|e| e.to_string())?;
+    let dialect = option_value(opts, "dialect")
+        .map(schema::parse_dialect)
+        .transpose()
+        .map_err(|e| e.to_string())?
+        .unwrap_or(DatabaseDialect::Unspecified);
+    Ok((profile, dialect))
 }
 
 fn resolve_copy_database_path(
