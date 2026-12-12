@@ -543,6 +543,12 @@ pub struct DataChunkHandle<'a, 'chunk> {
     pub context: &'a dyn FFILink,
 }
 impl<'a, 'chunk> DataChunkHandle<'a, 'chunk> {
+    pub(crate) fn borrowed(context: &'a Context, output: &'a mut DataChunk<'chunk>) -> Self {
+        Self {
+            chunk: ChunkStorage::Borrowed(output),
+            context,
+        }
+    }
     #[cfg(test)]
     pub fn new(
         context: &'a duckdb_neo::connection::Connection,
@@ -731,10 +737,7 @@ impl<T: VTab> TableFunctionCallbacks for TableAdapter<T> {
         crate::vtab_safety::guard_callback("SpannerTable", "exec", || {
             T::func(
                 &TableFunctionInfo { bind, init },
-                &mut DataChunkHandle {
-                    chunk: ChunkStorage::Borrowed(output),
-                    context: ctx,
-                },
+                &mut DataChunkHandle::borrowed(ctx, output),
             )
         })
         .map_err(error)

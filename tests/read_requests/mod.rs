@@ -735,6 +735,81 @@ fn proto_enum_wire_values_and_type_names() {
 }
 
 #[test]
+fn copy_from_checks_metadata_and_rolls_back_after_a_partial_stream() {
+    use proto::TypeCode::{Int64, String as Str};
+    let service = Service::new();
+    let conn = &service.conn;
+    conn.execute_batch(
+        "SET threads=8; SET spanner_database_role='reader';
+        SET spanner_rpc_attempt_timeout_ms=5000;
+        CREATE TABLE dst(id BIGINT); INSERT INTO dst VALUES (-1)",
+    )
+    .unwrap();
+    let sql = "COPY dst FROM 'T' (FORMAT spanner, dialect 'googlesql', request_tag 'op=import')";
+    for (stream, expected) in [
+        (
+            rows(&[("Renamed", Int64)], vec![]),
+            "schema changed since bind",
+        ),
+        (rows(&[("Id", Str)], vec![]), "schema changed since bind"),
+        (
+            rows(&[("Id", Int64), ("Extra", Int64)], vec![]),
+            "schema changed since bind",
+        ),
+        (
+            stream_rows(
+                &[("Id", Int64)],
+                (1..=4111).map(|i| text(&i.to_string())).collect(),
+                true,
+            ),
+            "late stream failure",
+        ),
+    ] {
+        service.seen.lock().unwrap().response = Some(stream);
+        let error = conn.execute_batch(sql).unwrap_err().to_string();
+        assert!(error.contains(expected), "{error}");
+        assert_eq!(
+            conn.query_row("SELECT count(*), min(id) FROM dst", [], |r| Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, i64>(1)?
+            )))
+            .unwrap(),
+            (1, -1)
+        );
+    }
+    conn.execute_batch(sql).unwrap();
+    assert_eq!(
+        conn.query_row("SELECT count(*), sum(id)::bigint FROM dst", [], |r| Ok((
+            r.get::<_, i64>(0)?,
+            r.get::<_, i64>(1)?
+        )))
+        .unwrap(),
+        (2, 0)
+    );
+    let seen = service.seen.lock().unwrap();
+    assert!(seen.roles.iter().any(|role| role == "reader"));
+    assert!(seen.roles.iter().all(|role| role == "reader"));
+    assert_eq!(seen.reads.len(), 5);
+    for read in &seen.reads {
+        assert_eq!(read.table, "T");
+        assert_eq!(read.columns, ["Id"]);
+        assert!(read.key_set.as_ref().unwrap().all);
+        assert!(read.partition_token.is_empty());
+        assert_eq!(
+            read.request_options.as_ref().unwrap().request_tag,
+            "op=import"
+        );
+    }
+    assert_eq!(
+        seen.steps
+            .iter()
+            .filter(|(step, timeout)| *step == "serial_read" && timeout.is_some())
+            .count(),
+        5
+    );
+}
+
+#[test]
 fn result_drift_fails_even_without_rows_or_before_auto_fallback() {
     use proto::TypeCode::{Int64, String as Str};
     let service = Service::new();

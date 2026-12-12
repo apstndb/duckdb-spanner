@@ -644,7 +644,7 @@ Pass `request_tag` on queries, scans, VARIANT wrappers, query plans and SQL
 tables. Use up to 50 printable ASCII characters. NULL and empty tags are
 omitted. Keep personal data and secrets out of tags. Query PLAN and execution,
 including partition execution and serial fallback, carry the tag. Internal
-table schema lookups, partition creation and COPY do not use it.
+table schema lookups, partition creation and COPY writes do not use it.
 
 ### Named Parameters
 
@@ -851,6 +851,28 @@ COPY my_table TO 'Users' (
     dialect 'googlesql'
 );
 ```
+
+### Experimental `COPY FROM` (Read from Spanner)
+
+`COPY FROM` reads one whole Spanner table through the Read API.
+Create the destination with the exact DuckDB types produced by `spanner_scan`.
+Specify destination columns in any order. Each must match one source column
+by name, ignoring ASCII case. Omitted destination columns use DuckDB defaults.
+An ambiguous or missing name, a different type or a changed result schema
+stops the import.
+
+```sql
+CREATE TABLE imported (Id BIGINT, Name VARCHAR, Source VARCHAR DEFAULT 'spanner');
+COPY imported (Name, Id) FROM 'Users' (FORMAT spanner, request_tag 'op=import');
+```
+
+Use a table or schema-qualified table name. You can specify `database_path`,
+`project`, `instance`, `database`, `endpoint` and `endpoint_mode`, plus
+`dialect` and `request_tag`. Configure the database role, TLS, stream idle
+timeout and RPC attempt timeout on the session before binding.
+A single reader streams the requested columns. Use `INSERT INTO ... SELECT`
+with `spanner_scan` or `spanner_query` for casts, expressions, key ranges
+or parallel reads. COPY write options do not apply to imports.
 
 ## Query Parameters
 
@@ -1134,7 +1156,7 @@ This extension registers the following names into the global DuckDB namespace.
 | `spanner_ddl` | table macro | Execute DDL synchronously (see [`spanner_ddl`](#spanner_ddl)) |
 | `spanner_ddl_async` | table macro | Submit DDL asynchronously (see [`spanner_ddl_async`](#spanner_ddl_async)) |
 | `spanner_operations` | table macro | List DDL operations (see [`spanner_operations`](#spanner_operations)) |
-| `spanner` | copy function | Write to Spanner via `COPY TO` (see [`COPY TO`](#copy-to-write-to-spanner)) |
+| `spanner` | copy function | Write with [`COPY TO`](#copy-to-write-to-spanner) or read with [`COPY FROM`](#experimental-copy-from-read-from-spanner) |
 | `spanner_value(val)` | scalar function | Auto-detect Spanner type from DuckDB type (see [Query Parameters](#query-parameters)) |
 | `spanner_typed(val, type_name)` | scalar function | Explicit Spanner type wrapper (see [Query Parameters](#query-parameters)) |
 | `spanner_params(s)` | scalar function | Convert a STRUCT to a JSON params string for `spanner_query_raw` |

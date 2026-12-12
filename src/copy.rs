@@ -1,4 +1,4 @@
-//! Native v2 COPY: bounded Spanner mutation windows committed only from flush.
+//! Native v2 COPY streams table reads and commits write batches only from flush.
 use crate::{
     client, config,
     connection::{ConnectionProfile, EndpointMode},
@@ -32,6 +32,9 @@ use std::{
     sync::{Arc, Mutex},
     time::Duration,
 };
+
+mod from;
+
 const DEFAULT_BATCH_SIZE: usize = 1000;
 const MAX_BATCH_SIZE: usize = 80_000;
 const EXPLICIT_EMULATOR_WRITE_MAX_ATTEMPTS: u32 = 5;
@@ -341,7 +344,7 @@ impl CopyToStatisticsCallbacks for Copy {
 pub(crate) fn register(ext: &Extension) -> NeoResult<()> {
     CopyFunctionBuilder::new("spanner", Copy)
         .with_statistics()
-        .register(ext)
+        .register_to_and_from(ext)
 }
 fn validate_source(ty: &LogicalTypeHandle) -> Result<(), String> {
     use LogicalTypeId::*;
