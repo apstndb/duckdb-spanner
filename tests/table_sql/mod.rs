@@ -143,7 +143,7 @@ impl Fixture {
                     for condition in conditions.split(" AND ").filter(|s| !s.is_empty()) {
                         let (column, expr) = condition.split_once(' ').unwrap();
                         let (op, args) = expr.split_once(' ').unwrap();
-                        assert!(matches!(op, ">" | "=" | "IN"));
+                        assert!(matches!(op, ">" | ">=" | "<" | "<=" | "=" | "IN"));
                         let col = match column {
                             "`Id`" => 0,
                             "`Val`" => 1,
@@ -179,12 +179,13 @@ impl Fixture {
                         .filter(|(id, value, _)| {
                             thresholds.iter().all(|(col, op, values)| {
                                 let candidate = if *col == 0 { Some(*id) } else { *value };
-                                candidate.is_some_and(|v| {
-                                    if *op == ">" {
-                                        v > values[0]
-                                    } else {
-                                        values.contains(&v)
-                                    }
+                                candidate.is_some_and(|v| match *op {
+                                    ">" => v > values[0],
+                                    ">=" => v >= values[0],
+                                    "<" => v < values[0],
+                                    "<=" => v <= values[0],
+                                    "=" | "IN" => values.contains(&v),
+                                    _ => unreachable!(),
                                 })
                             })
                         })
@@ -385,6 +386,43 @@ fn count(conn: &duckdb::Connection, sql: &str) -> i64 {
 }
 
 #[test]
+fn sql_table_range_rpc_bounds_and_parameters() {
+    let fixture = Fixture::new();
+    let conn = fixture.connection();
+    for (predicate, n, ops) in [
+        ("Val >= 0", 4, vec![">="]),
+        ("Val <= 0", 3, vec!["<="]),
+        ("Val < 0", 2, vec!["<"]),
+        // These become BETWEEN nodes in DuckDB 2.0.1. The remote
+        // bounds include the edges. Results must still exclude open edges.
+        ("Val >= 0 AND Val < 4", 1, vec![">=", "<="]),
+        ("Val > -3 AND Val <= 4", 3, vec![">=", "<="]),
+        ("Val > -3 AND Val < 4", 1, vec![">=", "<="]),
+        ("Val BETWEEN -3 AND 4", 4, vec![">=", "<="]),
+    ] {
+        let before = fixture.data_requests().len();
+        assert_eq!(
+            count(
+                &conn,
+                &format!("SELECT count(*) FROM {SOURCE} WHERE {predicate}")
+            ),
+            n
+        );
+        let requests = fixture.data_requests();
+        let req = &requests[before];
+        for op in &ops {
+            assert!(
+                req.sql.contains(&format!("`Val` {op} @")),
+                "{predicate}: {}",
+                req.sql
+            );
+        }
+        assert_eq!(req.param_types.len(), ops.len());
+        assert_eq!(req.params.as_ref().unwrap().fields.len(), ops.len());
+    }
+}
+
+#[test]
 fn sql_table_predicate_differential_and_rpc_contract() {
     let fixture = Fixture::new();
     let conn = fixture.connection();
@@ -397,6 +435,24 @@ fn sql_table_predicate_differential_and_rpc_contract() {
         "Val > 0 OR Val IS NULL",
         "NOT (Val > 0)",
         "Val >= 0",
+        "Val >= 0 AND Val < 4",
+        "Val >= 0 AND Val <= 4",
+        "Val > 0 AND Val < 4",
+        "Val > 0 AND Val <= 4",
+        "Val <= -3 AND Val >= 0",
+        "Val < 4 AND Val <= 4",
+        "Val >= 4 AND Val > 4",
+        "Val < '-9223372036854775808'::BIGINT",
+        "Val <= '-9223372036854775808'::BIGINT",
+        "Val >= 9223372036854775807::BIGINT",
+        "Val <= 9223372036854775807::BIGINT",
+        "Val >= NULL::BIGINT",
+        "Val < 4 OR Val IS NULL",
+        "Val <= 4 AND Id >= 2 AND Id < 5",
+        "Val IN (-3,0,4) AND Val <= 0",
+        "Val BETWEEN 0 AND 4 AND Id > 1",
+        "Val <= 3.5::DOUBLE",
+        "Val < 9223372036854775808::HUGEINT",
         "Val = 4",
         "Val <> 4",
         "COALESCE(Val,100) > 5",

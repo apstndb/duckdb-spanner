@@ -432,13 +432,18 @@ FROM spanner_table_sql('Users', filter_pushdown := false)
 WHERE Age > 21::BIGINT;
 ```
 
-DuckDB can offer `=`, `>` and `IN` predicates on direct GoogleSQL `INT64`
-columns with non-NULL `BIGINT` constants. For example, `WHERE TenantId = 1
-AND Id IN (1, 3, 7)` can use both columns in the remote query. The limit is
-12 constants per offered list and 64 distinct columns per scan. DuckDB can
-fold constants, rewrite lists or keep a predicate local. Accepted predicates
-are combined with `AND`. Remaining predicates run locally. Remote errors propagate,
-including after a predicate was accepted. There is no unfiltered fallback.
+DuckDB can offer `=`, `<`, `<=`, `>`, `>=` and `IN` predicates on direct
+GoogleSQL `INT64` columns with non-NULL `BIGINT` constants. For example,
+`WHERE TenantId = 1 AND Id IN (1, 3, 7)` can use both columns in the remote
+query. The limit is 12 constants per offered list and 64 distinct columns per
+scan. The extension combines accepted predicates with `AND`.
+
+DuckDB 2.0.1 may combine comparisons such as `Id >= 10 AND Id < 20` into a
+single range expression. The callback cannot tell which endpoints are open.
+In that case Spanner can narrow the read to `Id >= 10 AND Id <= 20` and DuckDB
+still applies the original filter, excluding 20. DuckDB can also fold constants,
+rewrite lists or keep a filter local. A remote error ends the query without
+an unfiltered retry.
 
 Connection options and session defaults, `database_role`, `request_tag`,
 `dialect`, `priority`, the four timestamp

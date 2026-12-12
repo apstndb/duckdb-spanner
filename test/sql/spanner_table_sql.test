@@ -40,6 +40,46 @@ SELECT count(*) FROM spanner_table_sql('ScalarTypes') WHERE Id=2 AND Id IN (2,4,
 ----
 1
 
+# A merged BETWEEN node may represent strict endpoints. The original
+# predicate must still exclude both endpoints even in a count-only scan.
+query I
+SELECT count(*) FROM spanner_table_sql('ScalarTypes') WHERE Id > 1 AND Id < 3;
+----
+1
+
+query I
+SELECT count(*) FROM spanner_table_sql('ScalarTypes') WHERE Id >= 1 AND Id <= 3;
+----
+3
+
+statement ok
+PREPARE sql_range AS SELECT sum(Id)::BIGINT FROM spanner_table_sql('ScalarTypes') WHERE Id >= $1::BIGINT AND Id < $2::BIGINT;
+
+query I
+EXECUTE sql_range(1,3);
+----
+3
+
+query I
+EXECUTE sql_range(2,4);
+----
+5
+
+query I
+EXECUTE sql_range(3,1);
+----
+NULL
+
+query I
+EXECUTE sql_range(NULL,2);
+----
+NULL
+
+query I
+EXECUTE sql_range(1,2);
+----
+1
+
 query I
 SELECT count(*) FROM spanner_query_plan('SELECT Id FROM ScalarTypes') WHERE plan_available=(node_count IS NOT NULL) AND plan_available=(plan_json IS NOT NULL);
 ----
